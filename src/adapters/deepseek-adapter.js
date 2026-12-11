@@ -1,0 +1,380 @@
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { execFileSync, spawn } = require('node:child_process');
+const { createInterface } = require('node:readline');
+const { readWhaleLedger, summarizeWhaleLedger } = require('../quota/deepseek-whale-ledger');
+const { normalizeProjectPath } = require('../store/repository');
+const { readDshSessionCatalog, isExistingDirectory } = require('./dsh-session-catalog');
+const { runDshSdkTurn } = require('./dsh-sdk-turn');
+const { createDshDesktopClient } = require('./dsh-desktop-client');
+
+const MODELS = [
+  { id: 'deepseek-flash', label: 'DeepSeek Flash' },
+  { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
+];
+const BALANCE_URL = 'https://api.deepseek.com/user/balance';
+const DSH_ACCOUNT_NOT_SIGNED_IN = 'ACCOUNT_SIGN_IN_REQUIRED';
+const SDK_PRESETS = new Set(['standard', 'minimal', 'ptc']);
+
+function resolveDesktopDshCommand(executable) {
+  const asar = path.join(path.dirname(executable), 'resources', 'app.asar');
+  if (!fs.existsSync(executable) || !fs.existsSync(asar)) return null;
+  const entry = path.join(asar, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js');
+  return { command: executable, prefix: ['--expose-internals', entry], env: { ELECTRON_RUN_AS_NODE: '1' } };
+}
+
+function resolveDshCommand(bin) {
+  if (!bin) return null;
+  if (/^DeepSeek Harness\.exe$/i.test(path.basename(bin))) return resolveDesktopDshCommand(bin);
+  if (/\.[cm]?js$/i.test(bin)) return { command: process.execPath, prefix: [bin] };
+  if (!/\.(cmd|bat)$/i.test(bin)) return { command: bin, prefix: [] };
+
+  const dir = path.dirname(bin);
+  const npmEntry = path.join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
+  if (fs.existsSync(npmEntry)) return { command: process.execPath, prefix: [npmEntry] };
+
+  const desktop = path.resolve(dir, '../../../..');
+  return resolveDesktopDshCommand(path.join(desktop, 'DeepSeek Harness.exe'));
+}
+
+function resolveBuiltInPreset(cli, preset) {
+  if (!SDK_PRESETS.has(preset)) return null;
+  const filename = `${preset}.patch.yml`;
+  const entry = cli.prefix.at(-1) || cli.command;
+  if (cli.env?.ELECTRON_RUN_AS_NODE) {
+    return path.resolve(path.dirname(entry), '../..', 'dsh-web-app', 'presets', filename);
+  }
+  try {
+    const dir = path.dirname(fs.realpathSync(entry));
+    const adjacent = path.resolve(dir, '../..', 'dsh-web-app', 'presets', filename);
+    return fs.existsSync(adjacent) ? adjacent : require.resolve(`@deepseek-ai/dsh-web-app/presets/${filename}`, { paths: [dir] });
+  } catch {
+    return null;
+  }
+}
+
+function findDshCommand() {
+  const windows = process.platform === 'win32';
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  if (windows && process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, 'npm'));
+  dirs.push(path.join(os.homedir(), '.local', 'bin'));
+  for (const dir of dirs) {
+    for (const name of windows ? ['dsh.exe', 'dsh.cmd'] : ['dsh']) {
+      const candidate = path.resolve(dir.replace(/^"|"$/g, ''), name);
+      if (fs.existsSync(candidate)) {
+        const invocation = resolveDshCommand(candidate);
+        if (invocation) return invocation;
+      }
+    }
+  }
+  if (!windows) return null;
+  try {
+    const candidates = execFileSync('powershell.exe', ['-NoProfile', '-Command', [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+      "Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -Unique",
+      "$registrations = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', 'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', 'HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'",
+      "Get-ItemProperty -Path $registrations -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'DeepSeek Harness' -and $_.InstallLocation } | ForEach-Object { Join-Path $_.InstallLocation 'DeepSeek Harness.exe' }",
+    ].join('\n')],
+    { encoding: 'utf8', timeout: 9000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    for (const executable of candidates.split(/\r?\n/)) {
+      if (!path.isAbsolute(executable)) continue;
+      const invocation = resolveDesktopDshCommand(executable);
+      if (invocation) return invocation;
+    }
+  } catch {
+    // Windows installation metadata is optional when using the npm CLI.
+  }
+  return null;
+}
+
+function createDeepSeekAdapter({ repo, apiKey = process.env.DEEPSEEK_API_KEY, dshBin = process.env.DSH_CLI_PATH,
+  dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh'),
+  fetchFn = global.fetch, spawnFn = spawn, timeoutMs = 10 * 60_000, readUsageLedger = () => readWhaleLedger(dshHome),
+  desktop = createDshDesktopClient(dshHome) } = {}) {
+  let invocation;
+  let pendingBalance;
+  let balanceCache;
+  let balanceExpiry = 0;
+  let catalog = [];
+  let catalogExpiry = 0;
+  const key = apiKey?.trim();
+
+  function getInvocation() {
+    invocation ??= dshBin === undefined ? findDshCommand() : resolveDshCommand(dshBin);
+    return invocation;
+  }
+
+  function listModels() {
+    return { defaultModel: MODELS[0].id, models: MODELS };
+  }
+
+  function getCatalog() {
+    if (Date.now() >= catalogExpiry) {
+      catalog = readDshSessionCatalog(dshHome);
+      catalogExpiry = Date.now() + 2000;
+    }
+    return catalog;
+  }
+
+  async function discoverProjects() {
+    const projects = new Map();
+    for (const session of getCatalog()) {
+      const key = session.projectPath.toLowerCase();
+      if (session.projectAvailable && !projects.has(key)) {
+        projects.set(key, { name: session.projectName, path: session.projectPath, lastUsedAt: session.updatedAt });
+      }
+    }
+    for (const workspace of await desktop.catalog() || []) {
+      const key = normalizeProjectPath(workspace.path).toLowerCase();
+      if (!key || !isExistingDirectory(workspace.path)) continue;
+      projects.set(key, { ...projects.get(key), path: workspace.path, name: workspace.name, deepseekDesktop: true });
+    }
+    return [...projects.values()];
+  }
+
+  function resolveSessionProjectPath(sessionId) {
+    const session = getCatalog().find((entry) => entry.sessionId === sessionId);
+    const run = !session && repo?.listRuns({ agent: 'deepseek', sessionId, status: 'succeeded', limit: 1 })[0];
+    return session?.projectPath || run?.projectPath || '';
+  }
+
+  function listSessions({ projectPath, limit = 50 } = {}) {
+    const sessions = new Map(getCatalog().map((entry) => [entry.sessionId, entry]));
+    const runs = repo?.listRuns({ agent: 'deepseek', status: 'succeeded', limit: Math.max(100, limit * 3) }) || [];
+    for (const run of runs) {
+      if (!run.sessionId) continue;
+      const existing = sessions.get(run.sessionId);
+      if (existing?.title || existing?.source === 'deepseek_managed') continue;
+      sessions.set(run.sessionId, {
+        sessionId: run.sessionId, projectPath: run.projectPath,
+        projectAvailable: isExistingDirectory(run.projectPath),
+        updatedAt: run.finishedAt || run.startedAt, source: 'deepseek_managed',
+        ...existing,
+        title: run.prompt?.split(/\r?\n/, 1)[0].slice(0, 100) || '',
+      });
+    }
+    const filter = normalizeProjectPath(projectPath).toLowerCase();
+    return [...sessions.values()].filter((session) => !filter || session.projectPath.toLowerCase() === filter)
+      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))).slice(0, limit)
+      .map((session) => ({ ...session, requiresDesktop: Boolean(session.agentPreset && !SDK_PRESETS.has(session.agentPreset)) }));
+  }
+
+  async function listDesktopSessions({ projectPath, limit = 50 } = {}) {
+    const catalog = await desktop.catalog();
+    if (!catalog) return [];
+    const filter = normalizeProjectPath(projectPath).toLowerCase();
+    const sessions = new Map(listSessions({ limit: 1000 }).map((row) => [row.sessionId, row]));
+    return catalog.filter((workspace) => !filter || normalizeProjectPath(workspace.path).toLowerCase() === filter)
+      .flatMap((workspace) => workspace.sessionIds.map((sessionId) => ({
+        ...sessions.get(sessionId), sessionId, projectPath: workspace.path, projectName: workspace.name,
+        source: 'deepseek_desktop', projectAvailable: isExistingDirectory(workspace.path), requiresDesktop: false,
+      }))).sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))).slice(0, limit);
+  }
+
+  async function getDesktopStatus() {
+    return { connected: Boolean(await desktop.catalog()) };
+  }
+
+  async function queryBalance() {
+    try {
+      const response = await fetchFn(BALANCE_URL, {
+        headers: { Authorization: `Bearer ${key}` }, redirect: 'error', signal: AbortSignal.timeout(6500),
+      });
+      if (response.status === 401 || response.status === 403) return { status: 'unauthorized' };
+      if (!response.ok) return { status: 'unavailable' };
+      const { is_available: funded, balance_infos: info } = await response.json();
+      if (typeof funded !== 'boolean' || !Array.isArray(info)) return { status: 'unavailable' };
+      const balances = info.filter((row) => row && ['CNY', 'USD'].includes(row.currency) &&
+        [row.total_balance, row.granted_balance, row.topped_up_balance].every((v) => typeof v === 'string' && /^\d+(?:\.\d+)?$/.test(v)))
+        .map((row) => ({ currency: row.currency, totalBalance: row.total_balance,
+          grantedBalance: row.granted_balance, toppedUpBalance: row.topped_up_balance }));
+      if (!balances.length && info.length) return { status: 'unavailable' };
+      return { status: 'available', source: 'api', funded, balances, updatedAt: new Date().toISOString() };
+    } catch {
+      return { status: 'unavailable' };
+    }
+  }
+
+  async function collectBalance() {
+    const [official, ledger] = await Promise.all([
+      key ? queryBalance() : { status: 'not_configured' },
+      readUsageLedger(),
+    ]);
+    const { balance, pricingPeriod, usage } = summarizeWhaleLedger(ledger);
+    const snapshot = official.status === 'available' ? official : balance || official;
+    return { ...snapshot, pricingPeriod, usage };
+  }
+
+  async function getBalance() {
+    if (Date.now() < balanceExpiry) return balanceCache;
+    if (!pendingBalance) {
+      pendingBalance = collectBalance().then((snapshot) => {
+        balanceCache = snapshot;
+        balanceExpiry = Date.now() + (snapshot.status === 'available' ? 30_000 : 5000);
+        return snapshot;
+      }).finally(() => {
+        pendingBalance = null;
+      });
+    }
+    return pendingBalance;
+  }
+
+  async function runHarness({ runId, prompt, projectPath, sessionId, model, mode = 'ask', sandbox, signal, onEvent }, provider) {
+    const permission = mode === 'review' ? 'read-only' : sandbox || (mode === 'execute' ? 'workspace-write' : 'read-only');
+    const result = (status, errorMessage, outputText = '', errorCode = null) => ({
+      sessionId: sessionId || null, sandbox: permission, status, outputText, errorMessage, errorCode, rawEvents: [],
+    });
+    const failure = (detail, code) => {
+      const diagnostic = String(detail || '');
+      if (/already owned by an active write handle/i.test(diagnostic)) {
+        return result('failed', '这个 DeepSeek 会话正由 DSH 桌面端或另一个任务打开。可释放原会话后重试，或在同项目另开会话。', '', 'DSH_SESSION_BUSY');
+      }
+      if (/one-shot runner does not compose|unknown agent preset|preset.+patch\.yml.+(?:not found|ENOENT)/i.test(diagnostic)) {
+        return result('failed', '当前 DSH 运行时无法加载原会话预设。可在 DSH 桌面端续聊，或在同项目另开会话。', '', 'DSH_PRESET_UNAVAILABLE');
+      }
+      const errorCode = code || diagnostic.match(/(?:^|\n)(?:dsh:\s+)?([A-Z][A-Z_0-9]+):/)?.[1];
+      if (errorCode === 'MISSING_CREDENTIAL' || errorCode === DSH_ACCOUNT_NOT_SIGNED_IN) {
+        return result('failed', 'DeepSeek Harness 缺少登录凭据。请在 DSH 登录 DeepSeek 账号，或配置 DEEPSEEK_API_KEY。', '', errorCode);
+      }
+      if (errorCode === 'ACCOUNT_TOKEN_INVALID') {
+        return result('failed', 'DeepSeek Harness 的账号登录已失效。请在 DSH 重新登录。', '', errorCode);
+      }
+      let message = diagnostic.trim().replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[已隐藏]');
+      if (key) message = message.replaceAll(key, '[已隐藏]');
+      return result('failed', message.slice(0, 4096) || 'DeepSeek Harness 未完成任务。', '', errorCode);
+    };
+    if (signal?.aborted) return result('cancelled', '任务已取消。');
+    if (!['read-only', 'workspace-write'].includes(permission)) {
+      return result('failed', 'DeepSeek Harness 支持只读和工作区写入。');
+    }
+    const selected = model || MODELS[0].id;
+    if (!MODELS.some((entry) => entry.id === selected)) return result('failed', 'DeepSeek 模型不在受支持的列表中。');
+    const cli = getInvocation();
+    if (!cli) return result('failed', '未找到 DeepSeek Harness CLI。请安装 @deepseek-ai/dsh 或设置 DSH_CLI_PATH。');
+    const nativePreset = sessionId && getCatalog().find((entry) => entry.sessionId === sessionId)?.agentPreset;
+    const presetPatch = nativePreset && resolveBuiltInPreset(cli, nativePreset);
+    if (nativePreset && !presetPatch) {
+      return result('failed', '当前 DSH 运行时无法加载此会话的预设。可在 DSH 桌面端续聊，或在同项目另开会话。', '', 'DSH_PRESET_UNAVAILABLE');
+    }
+    const cwd = (sessionId && resolveSessionProjectPath(sessionId)) || projectPath || undefined;
+    if (cwd && !isExistingDirectory(cwd)) return result('failed', 'DeepSeek 会话对应的项目目录已不可用。');
+    const overlayPath = path.join(os.tmpdir(), `agents-manager-dsh-${randomUUID()}.json`);
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
+
+    try {
+      const overlay = [
+        { id: 'agent-default-model', config: { provider, model: selected } },
+        { id: 'session-log-deepseek', config: { enabled: false } },
+      ];
+      if (provider === 'deepseek-account') {
+        for (const id of ['credentials', 'authorization', 'deepseek-account']) overlay.push({ id, disabled: false });
+      }
+      if (presetPatch) {
+        const presets = Object.fromEntries(['read-only', 'workspace-write'].map((mode) =>
+          [mode, { name: mode, sandbox: mode, approval: 'never' }]));
+        overlay.push({ id: 'permission', config: { defaultPreset: permission, presets } },
+          { id: 'schedule', disabled: true }, { id: 'tool-schedule', disabled: true });
+        if (key) overlay.push({ id: 'credentials', disabled: true }, { id: 'authorization', disabled: true }, { id: 'deepseek-account', disabled: true });
+      }
+      await fs.promises.writeFile(overlayPath, JSON.stringify(overlay), { flag: 'wx' });
+      stop.throwIfAborted();
+      const spawnOptions = {
+        cwd, shell: false, windowsHide: true,
+        env: { ...process.env, ...cli.env, DSH_HOME: dshHome, ...(key ? { DEEPSEEK_API_KEY: key } : {}) },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      };
+      const emit = (event) => onEvent?.({ runId, agent: 'deepseek', ...event });
+      if (presetPatch) {
+        const child = spawnFn(cli.command, [...cli.prefix, '--profile', 'sdk', '--patch', presetPatch, '--patch', overlayPath], spawnOptions);
+        const output = await runDshSdkTurn(child, {
+          cwd: cwd || process.cwd(), provider, model: selected, sessionId, permission, prompt: String(prompt || ''), signal: stop,
+          onText: (text) => emit({ type: 'stdout', text }),
+        });
+        catalogExpiry = 0;
+        return result('succeeded', null, output);
+      }
+
+      const args = [...cli.prefix, '--profile', 'headless', '--patch', overlayPath, '--json',
+        '--permission-mode', permission, '--approval-policy', 'never'];
+      if (sessionId) args.push('--session-id', sessionId);
+      const child = spawnFn(cli.command, [...args, '-'], spawnOptions);
+      let last;
+      let eventError;
+      let stderr = '';
+      const lines = createInterface({ input: child.stdout });
+      lines.on('line', (line) => {
+        let event;
+        try { event = JSON.parse(line); } catch { return; }
+        sessionId = event.sessionId || sessionId;
+        if (event.type === 'final') last = event;
+        if (event.type === 'error') eventError = event.message;
+        if (event.type === 'text' && typeof event.text === 'string') {
+          emit({ type: 'stdout', text: event.text });
+        }
+      });
+      child.stderr.on('data', (chunk) => { stderr = `${stderr}${chunk}`.slice(-4096); });
+      child.stdin.on('error', () => {});
+      const abort = () => child.kill();
+      try {
+        const code = await new Promise((resolve, reject) => {
+          child.once('error', reject);
+          child.once('close', resolve);
+          stop.addEventListener('abort', abort, { once: true });
+          if (stop.aborted) abort();
+          else child.stdin.end(String(prompt || ''));
+        });
+        stop.throwIfAborted();
+        if (code !== 0 || last?.reason?.kind !== 'completed' || typeof last.text !== 'string') {
+          const finalError = last?.reason?.error;
+          const stderrCode = stderr.match(/^dsh:\s+([A-Z][A-Z_0-9]+):/m)?.[1];
+          return failure(eventError || finalError?.message || stderr, finalError?.code || last?.reason?.code || stderrCode);
+        }
+        catalogExpiry = 0;
+        return result('succeeded', null, last.text);
+      } finally {
+        stop.removeEventListener('abort', abort);
+        lines.close();
+      }
+    } catch (error) {
+      if (signal?.aborted) return result('cancelled', '任务已取消。');
+      if (timeout.aborted) return result('failed', 'DeepSeek Harness 运行超时。');
+      if (presetPatch) return failure(error.message, typeof error.cause === 'string' ? error.cause : undefined);
+      return result('failed', `DeepSeek Harness 启动失败${error.code ? ` (${error.code})` : ''}。`);
+    } finally {
+      await fs.promises.unlink(overlayPath).catch(() => {});
+    }
+  }
+
+  async function runTurn(request = {}) {
+    if (request.deepseekDesktop === true) {
+      const { runId, sessionId, projectPath, model, mode, sandbox, prompt, signal } = request;
+      const permission = mode === 'review' ? 'read-only' : sandbox || (mode === 'execute' ? 'workspace-write' : 'read-only');
+      const deadline = AbortSignal.timeout(timeoutMs);
+      try {
+        const result = await desktop.run({ runId, sessionId, projectPath, model, sandbox: permission, prompt },
+          signal ? AbortSignal.any([signal, deadline]) : deadline);
+        catalogExpiry = 0;
+        return { ...result, sandbox: permission };
+      } catch (error) {
+        return { status: signal?.aborted ? 'cancelled' : 'failed', sessionId, sandbox: permission,
+          errorMessage: signal?.aborted ? '已停止等待 DSH 桌面回复。' : `DSH 桌面派发失败：${error.message}` };
+      }
+    }
+    if (key) return runHarness(request, 'deepseek-official');
+    const account = await runHarness(request, 'deepseek-account');
+    if (!request.sessionId && account.errorCode === DSH_ACCOUNT_NOT_SIGNED_IN) {
+      return runHarness(request, 'deepseek-official');
+    }
+    return account;
+  }
+
+  return { id: 'deepseek', displayName: 'DeepSeek Harness', listModels, listSessions, discoverProjects,
+    resolveSessionProjectPath, listDesktopSessions, getDesktopStatus, getBalance, runTurn };
+}
+
+module.exports = { createDeepSeekAdapter };

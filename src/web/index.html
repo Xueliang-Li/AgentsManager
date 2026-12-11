@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentsManager — 本地多 Agent 协同调度与额度中心</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot" aria-hidden="true"></div>
+      <div>
+        <h1>AgentsManager</h1>
+        <p class="subtitle">本地多 Agent 协同调度与额度中心 (127.0.0.1)</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button id="refreshAllBtn" class="btn btn-secondary" type="button">刷新数据</button>
+      <button id="openAddProjectBtn" class="btn btn-secondary" type="button">+ 新增项目</button>
+      <button id="openQuotaSettingsBtn" class="btn btn-secondary" type="button">配额设置</button>
+      <div class="theme-switch" role="group" aria-label="界面主题切换">
+        <button id="themeLightBtn" class="theme-option active" data-theme-choice="light" type="button">浅色</button>
+        <button id="themeDarkBtn" class="theme-option" data-theme-choice="dark" type="button">暗色</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- 1. 顶部配额状态条 -->
+  <section class="quota-strip" aria-label="额度概览">
+    <div class="quota-cards">
+      <article class="quota-card" aria-labelledby="codexQuotaTitle">
+        <h2 class="quota-card-title agent-pill agent-codex" id="codexQuotaTitle">GPT · Codex</h2>
+        <div class="quota-windows">
+          <div class="quota-window">
+            <div class="quota-window-head"><span>5 小时</span><span class="quota-pct" id="codex5hPct">--</span></div>
+            <div class="meter-track"><div class="meter-fill" id="codex5hBar"></div></div>
+            <div class="quota-meta" id="codex5hMeta">正在读取...</div>
+          </div>
+          <div class="quota-window">
+            <div class="quota-window-head"><span>每周</span><span class="quota-pct" id="codex7dPct">--</span></div>
+            <div class="meter-track"><div class="meter-fill" id="codex7dBar"></div></div>
+            <div class="quota-meta" id="codex7dMeta">正在读取...</div>
+          </div>
+        </div>
+      </article>
+
+      <article class="quota-card" id="agyQuotaCard" aria-labelledby="agyQuotaTitle">
+        <h2 class="quota-card-title agent-pill agent-agy" id="agyQuotaTitle">AGY · Antigravity</h2>
+        <div class="quota-windows">
+          <div class="quota-window">
+            <div class="quota-window-head"><span>5 小时</span><span class="quota-pct" id="agyPct">--</span></div>
+            <div class="meter-track"><div class="meter-fill" id="agyBar"></div></div>
+            <div class="quota-meta" id="agy5hMeta"></div>
+          </div>
+          <div class="quota-window">
+            <div class="quota-window-head"><span>每周</span><span class="quota-pct" id="agy7dPct">--</span></div>
+            <div class="meter-track"><div class="meter-fill" id="agy7dBar"></div></div>
+            <div class="quota-meta" id="agy7dMeta"></div>
+          </div>
+        </div>
+        <details class="quota-details">
+          <summary>额度详情</summary>
+          <div class="quota-details-content">
+            <div class="quota-meta" id="agyMeta">正在读取...</div>
+            <div class="quota-meta" id="agyOtherQuota"></div>
+            <form id="agyCalibrateForm" class="cal-inline-form">
+              <input id="agyCal5hInput" type="number" min="0" max="100" step="0.1" placeholder="5h 剩余 %" aria-label="AGY 5 小时剩余百分比" />
+              <input id="agyCal7dInput" type="number" min="0" max="100" step="0.1" placeholder="每周剩余 %" aria-label="AGY 每周剩余百分比" />
+              <button class="btn btn-primary btn-sm" type="submit">标定/更正</button>
+              <button id="toggleAgyCalLogBtn" class="btn btn-ghost btn-sm" type="button">记录</button>
+            </form>
+            <div id="agyCalLogDrawer" class="cal-log-drawer hidden">
+              <div class="quota-meta" id="agyCalRateSummary"></div>
+              <div id="agyCalLogList" class="cal-log-list"></div>
+            </div>
+          </div>
+        </details>
+      </article>
+
+      <article class="quota-card" id="deepseekBalanceCard" aria-labelledby="deepseekBalanceTitle">
+        <div class="deepseek-quota-head">
+          <h2 class="quota-card-title agent-pill agent-deepseek" id="deepseekBalanceTitle">DeepSeek · 余额</h2>
+          <span class="quota-meta" id="deepseekPricingPeriod"></span>
+        </div>
+        <div class="quota-pct" id="deepseekBalance">—</div>
+        <div class="quota-meta" id="deepseekBalanceMeta">正在读取...</div>
+        <div class="quota-meta" id="deepseekUsage" title="按小鲸鱼记录的回合结束时间划分，北京时间。本机估算费用。"></div>
+      </article>
+    </div>
+
+    <div class="advisory-banner advisory-ok" id="advisoryBanner" role="status">
+      <div class="advisory-badge" id="advisoryBadge">正常</div>
+      <div class="advisory-text" id="advisoryMessage">正在检测 Codex 与 AGY 额度窗口...</div>
+    </div>
+  </section>
+
+  <!-- 主导航标签页 -->
+  <nav class="tabs" aria-label="主要视图">
+    <button class="tab active" data-tab="workflows" type="button">工作流审批台</button>
+    <button class="tab" data-tab="dispatch" type="button">统一调度控制台</button>
+    <button class="tab" data-tab="artifacts" type="button">共享产物缓存</button>
+  </nav>
+
+  <main class="workspace">
+    <!-- 2. 工作流审批台 -->
+    <section class="tab-panel active" id="tab-workflows">
+      <div class="split-layout">
+        <aside class="panel sidebar-panel">
+          <div class="panel-header">
+            <h2>协作工作流</h2>
+            <button id="toggleNewWfBtn" class="btn btn-primary btn-sm" type="button">+ 新建计划</button>
+          </div>
+
+          <form id="newWorkflowForm" class="card-form hidden">
+            <label>
+              <span>项目名称</span>
+              <select id="wfProjectSelect" required></select>
+              <small class="field-hint" id="wfProjectPathHint"></small>
+            </label>
+            <label>
+              <span>工作流标题</span>
+              <input id="wfTitleInput" placeholder="例如：实现配额顾问与审批流" required />
+            </label>
+            <label>
+              <span>初始计划（AGY 草案）</span>
+              <textarea id="wfPlanInput" rows="5" placeholder="输入分步骤实现计划..." required></textarea>
+            </label>
+            <div class="form-actions">
+              <button class="btn btn-primary btn-sm" type="submit">创建工作流</button>
+              <button id="cancelNewWfBtn" class="btn btn-ghost btn-sm" type="button">取消</button>
+            </div>
+          </form>
+
+          <div id="workflowList" class="item-list"></div>
+        </aside>
+
+        <section class="panel detail-panel" id="workflowDetailPanel">
+          <div class="empty-state" id="workflowEmptyState">
+            选择左侧已有工作流，或点击“+ 新建计划”启动「起草计划 → Codex 只读审阅 → 修订计划 → 用户审批 → 执行落地」协同闭环。
+          </div>
+
+          <div id="workflowDetailContent" class="hidden">
+            <div class="detail-header">
+              <div>
+                <h2 id="wfDetailTitle">工作流详情</h2>
+                <div class="detail-sub" id="wfDetailMeta"></div>
+              </div>
+              <span class="status-badge" id="wfDetailStatus">起草计划</span>
+            </div>
+
+            <div class="stage-stepper" id="wfStepper"></div>
+
+            <!-- 当前阶段操作栏 -->
+            <div class="action-bar" id="wfActionBar"></div>
+
+            <!-- 提交修订计划表单 -->
+            <form id="revisePlanForm" class="card-form hidden">
+              <h3>提交修订后计划（提交后进入「待用户审批」阶段）</h3>
+              <textarea id="reviseContentInput" rows="6" placeholder="结合 Codex 只读审阅意见更新后的最终实施计划..." required></textarea>
+              <div class="form-actions">
+                <button class="btn btn-primary btn-sm" type="submit">提交并请求审批</button>
+                <button id="cancelReviseBtn" class="btn btn-ghost btn-sm" type="button">取消</button>
+              </div>
+            </form>
+
+            <!-- 用户显式审批闸门 -->
+            <form id="approvalForm" class="approval-box hidden">
+              <div class="approval-head">
+                <h3>用户审批闸门（必须显式确认执行方）</h3>
+                <span class="status-badge" id="approvalRecBadge">建议执行方：Codex</span>
+              </div>
+              <p class="approval-advisory" id="approvalAdvisoryText"></p>
+              <div class="form-grid-4">
+                <label>
+                  <span>确认执行方（绝不静默切换）</span>
+                  <select id="approvalExecutorSelect" required>
+                    <option value="codex">Codex CLI (codex)</option>
+                    <option value="agy">Antigravity</option>
+                    <option value="deepseek">DeepSeek Harness</option>
+                  </select>
+                </label>
+                <label>
+                  <span>执行模型</span>
+                  <select id="approvalModelSelect"></select>
+                </label>
+                <label id="approvalReasoningWrap">
+                  <span>推理强度</span>
+                  <select id="approvalReasoningSelect"></select>
+                </label>
+                <label>
+                  <span>执行沙箱策略</span>
+                  <select id="approvalSandboxSelect">
+                    <option value="workspace-write" selected>workspace-write（允许写工作区）</option>
+                    <option value="read-only">read-only（仅只读检查）</option>
+                  </select>
+                </label>
+              </div>
+              <label>
+                <span>审批备注 / 任务拆分说明</span>
+                <input id="approvalNoteInput" placeholder="可选：补充执行约束、拆分范围或切换理由..." />
+              </label>
+              <div class="form-actions">
+                <button class="btn btn-primary" type="submit">批准并开始执行</button>
+                <button id="rejectToReviseBtn" class="btn btn-danger" type="button">打回修订</button>
+              </div>
+            </form>
+
+            <!-- 计划 / 审阅 / 修订三栏对比 -->
+            <div class="comparison-grid">
+              <article class="artifact-card">
+                <div class="artifact-card-head">
+                  <h4>初始计划</h4>
+                  <span class="muted" id="wfPlanInfo"></span>
+                </div>
+                <pre class="code-viewer" id="wfPlanViewer">（暂无）</pre>
+              </article>
+              <article class="artifact-card">
+                <div class="artifact-card-head">
+                  <h4>Codex 只读审阅</h4>
+                  <span class="muted" id="wfReviewInfo"></span>
+                </div>
+                <pre class="code-viewer" id="wfReviewViewer">（尚未发起审阅）</pre>
+              </article>
+              <article class="artifact-card">
+                <div class="artifact-card-head">
+                  <h4>修订后计划</h4>
+                  <span class="muted" id="wfRevisedInfo"></span>
+                </div>
+                <pre class="code-viewer" id="wfRevisedViewer">（尚未提交修订）</pre>
+              </article>
+            </div>
+
+            <!-- 执行运行记录 -->
+            <div id="wfRunSection" class="run-box hidden">
+              <div class="artifact-card-head">
+                <h4>执行运行结果</h4>
+                <span class="status-badge" id="wfRunStatus"></span>
+              </div>
+              <pre class="code-viewer" id="wfRunOutput"></pre>
+
+              <form id="wfInboxCompleteForm" class="card-form hidden">
+                <h4>回填 AGY 收件箱执行结果</h4>
+                <textarea id="wfInboxOutputInput" rows="4" placeholder="粘贴 Antigravity 完成后的执行总结与验证结果..." required></textarea>
+                <div class="form-actions">
+                  <button class="btn btn-primary btn-sm" type="submit">标记 AGY 执行完成</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- 3. 统一调度控制台（方案 A：Codex 直接执行/续聊 + AGY 现有会话只读参考与收件箱派发） -->
+    <section class="tab-panel" id="tab-dispatch">
+      <div class="split-layout">
+        <section class="panel dispatch-form-panel">
+          <div class="panel-header">
+            <h2 id="dispatchHeading">Codex 直接调度与会话控制</h2>
+            <label class="inline-check">
+              <input id="includeArchivedCheckbox" type="checkbox" />
+              <span>显示已归档历史</span>
+            </label>
+          </div>
+
+          <form id="dispatchForm" class="stack-form">
+            <div class="form-grid-3">
+              <label>
+                <span>目标 Agent</span>
+                <select id="dispatchAgentSelect">
+                  <option value="codex">Codex CLI（直接执行 / 续聊）</option>
+                  <option value="agy">Antigravity / AGY</option>
+                  <option value="deepseek">DeepSeek Harness</option>
+                </select>
+              </label>
+
+              <label>
+                <span id="dispatchModelLabel">选择模型</span>
+                <select id="dispatchModelSelect"></select>
+              </label>
+
+              <label id="dispatchReasoningWrap">
+                <span>推理强度 (Reasoning Effort)</span>
+                <select id="dispatchReasoningSelect"></select>
+              </label>
+            </div>
+
+            <div class="form-grid-2">
+              <label>
+                <span>项目名称</span>
+                <select id="dispatchProjectSelect"></select>
+                <small class="field-hint" id="dispatchProjectPathHint"></small>
+              </label>
+
+              <!-- 会话选择（Codex 与 AGY 均支持新建或继续已有对话） -->
+              <label id="codexSessionWrap">
+                <span id="dispatchSessionLabel">会话选择（新建或续聊已有对话）</span>
+                <div class="inline-row">
+                  <select id="dispatchSessionSelect">
+                    <option value="">+ 新建会话</option>
+                  </select>
+                  <button id="reloadSessionsBtn" class="btn btn-secondary btn-sm" type="button">刷新</button>
+                </div>
+              </label>
+            </div>
+
+            <label id="dshDeliveryWrap" class="hidden">
+              <span>DeepSeek 会话位置</span>
+              <select id="dshDeliverySelect">
+                <option value="desktop">DSH 桌面工作区</option>
+                <option value="background">AgentsManager 后台</option>
+              </select>
+              <small id="dshDeliveryHint" class="field-hint"></small>
+            </label>
+
+            <!-- 仅 Codex 显示：运行模式与原生沙箱权限 -->
+            <div id="codexModeRow" class="form-grid-2">
+              <label>
+                <span>运行模式</span>
+                <select id="dispatchModeSelect">
+                  <option value="ask">直接提问 (ask)</option>
+                  <option value="review">只读审阅 (review，强制 read-only)</option>
+                  <option value="execute">执行改动 (execute，默认可写工作区)</option>
+                </select>
+              </label>
+
+              <label>
+                <span>沙箱权限（CLI 原生参数）</span>
+                <select id="dispatchSandboxSelect">
+                  <option value="read-only">read-only（操作系统沙箱只读）</option>
+                  <option value="workspace-write">workspace-write（仅限当前项目可写）</option>
+                </select>
+              </label>
+            </div>
+
+            <div id="codexFastModeWrap" class="inline-row">
+              <label class="inline-check">
+                <input id="codexFastModeCheckbox" type="checkbox" checked />
+                <span>极速启动（跳过 Codex 插件与 MCP 冷启动，纯问答 / 审阅更快；需要 MCP 工具时取消勾选）</span>
+              </label>
+            </div>
+
+            <label id="codexQueueWrap" class="inline-check hidden">
+              <input id="codexQueueCheckbox" type="checkbox" />
+              <span>通过已有 Codex 会话队列发送，沿用该会话的模型与权限</span>
+            </label>
+
+            <div class="info-note" id="sandboxHelpNote">
+              权限原理：Codex 通过原生命令行参数 <code>-s read-only</code> / <code>-s workspace-write</code>、<code>-m &lt;模型&gt;</code>、<code>-c model_reasoning_effort=...</code> 与 <code>-C &lt;项目路径&gt;</code> 控制执行环境，<strong>绝不篡改你的提示词</strong>；选择「只读审阅」时强制锁定 <code>read-only</code>。开启「极速启动」会跳过插件与 MCP 启动，降低每次 CLI 冷启动耗时。
+            </div>
+
+            <!-- 仅 AGY 显示（方案 A）：连接状态 + 现有 AGY 会话只读参考 -->
+            <div id="agyReadonlySessionsBox" class="readonly-box hidden">
+              <div class="artifact-card-head">
+                <div class="inline-row" style="align-items:center;">
+                  <h4>Antigravity 现有活跃会话（只读参考）</h4>
+                  <span class="status-badge" id="agyConnBadge">检测中...</span>
+                </div>
+                <button id="reloadAgySessionsBtn" class="btn btn-ghost btn-sm" type="button">刷新</button>
+              </div>
+              <p class="field-hint" id="agyConnHint" style="margin:0 0 8px;">
+                正在检测 Antigravity 官方 ConversationService 连接状态...
+              </p>
+              <div id="agyReadonlySessionsList" class="compact-list"></div>
+            </div>
+
+            <label>
+              <span id="dispatchPromptLabel">提示词内容</span>
+              <textarea id="dispatchPromptInput" rows="6" placeholder="输入指令，例如让 Codex 检查指定模块风险、审阅改动，或向 AGY 收件箱派发任务..." required></textarea>
+            </label>
+
+            <div class="form-actions">
+              <button id="sendDispatchBtn" class="btn btn-primary" type="submit">发送给 Codex（实时执行）</button>
+              <button id="cancelRunBtn" class="btn btn-danger hidden" type="button">取消当前任务</button>
+            </div>
+          </form>
+
+          <div class="stream-panel">
+            <div class="artifact-card-head">
+              <h3>实时流式输出</h3>
+              <span class="status-badge" id="activeRunBadge">空闲</span>
+            </div>
+            <pre class="code-viewer terminal" id="dispatchStreamOutput">已就绪。请选择目标 Agent、模型与项目后发送提示词。</pre>
+          </div>
+        </section>
+
+        <aside class="panel runs-panel">
+          <div class="panel-header">
+            <h2>近期运行记录与 AGY 收件箱</h2>
+            <button id="reloadRunsBtn" class="btn btn-ghost btn-sm" type="button">刷新</button>
+          </div>
+          <div id="runsList" class="item-list"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- 4. 共享产物缓存 -->
+    <section class="tab-panel" id="tab-artifacts">
+      <div class="split-layout">
+        <aside class="panel sidebar-panel">
+          <div class="panel-header">
+            <h2>共享产物缓存</h2>
+            <button id="toggleNewArtifactBtn" class="btn btn-primary btn-sm" type="button">+ 新建笔记</button>
+          </div>
+
+          <form id="newArtifactForm" class="card-form hidden">
+            <label>
+              <span>项目名称</span>
+              <select id="artProjectSelect"></select>
+            </label>
+            <div class="form-grid-2">
+              <label>
+                <span>作者 Agent</span>
+                <select id="artAuthorSelect">
+                  <option value="agy">Antigravity (agy)</option>
+                  <option value="codex">Codex (codex)</option>
+                  <option value="user">用户 (user)</option>
+                </select>
+              </label>
+              <label>
+                <span>产物类型</span>
+                <select id="artKindSelect">
+                  <option value="note">笔记 (note)</option>
+                  <option value="plan">初始计划 (plan)</option>
+                  <option value="review">审阅意见 (review)</option>
+                  <option value="revised_plan">修订计划 (revised_plan)</option>
+                  <option value="execution_result">执行结果 (execution_result)</option>
+                </select>
+              </label>
+            </div>
+            <label>
+              <span>标题</span>
+              <input id="artTitleInput" placeholder="输入产物标题" required />
+            </label>
+            <label>
+              <span>内容</span>
+              <textarea id="artContentInput" rows="4" placeholder="输入可供 AGY 与 Codex 共享查阅的上下文或总结..." required></textarea>
+            </label>
+            <div class="form-actions">
+              <button class="btn btn-primary btn-sm" type="submit">保存产物</button>
+              <button id="cancelNewArtBtn" class="btn btn-ghost btn-sm" type="button">取消</button>
+            </div>
+          </form>
+
+          <form id="artifactFilterForm" class="filter-bar">
+            <input id="artSearchQuery" placeholder="按标题、内容或标签关键词检索..." />
+            <div class="form-grid-2">
+              <select id="artFilterAuthor">
+                <option value="">全部作者</option>
+                <option value="agy">Antigravity (agy)</option>
+                <option value="codex">Codex (codex)</option>
+                <option value="user">用户 (user)</option>
+              </select>
+              <select id="artFilterKind">
+                <option value="">全部类型</option>
+                <option value="plan">初始计划</option>
+                <option value="review">审阅意见</option>
+                <option value="revised_plan">修订计划</option>
+                <option value="execution_result">执行结果</option>
+                <option value="note">笔记</option>
+              </select>
+            </div>
+            <button class="btn btn-secondary btn-sm" type="submit">筛选检索</button>
+          </form>
+
+          <div id="artifactList" class="item-list"></div>
+        </aside>
+
+        <section class="panel detail-panel">
+          <div class="empty-state" id="artifactEmptyState">
+            从左侧共享 SQLite 缓存中选择任意产物，即可查看完整正文并供多 Agent 复核复用。
+          </div>
+          <div id="artifactReader" class="hidden">
+            <div class="detail-header">
+              <div>
+                <h2 id="artReaderTitle">产物详情</h2>
+                <div class="detail-sub" id="artReaderMeta"></div>
+              </div>
+              <button id="copyArtifactBtn" class="btn btn-secondary btn-sm" type="button">复制内容</button>
+            </div>
+            <pre class="code-viewer tall" id="artReaderContent"></pre>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <!-- 新增项目弹窗 -->
+  <dialog id="addProjectDialog" class="modal">
+    <form id="addProjectForm" class="stack-form">
+      <div class="panel-header">
+        <h2>新增自定义项目</h2>
+        <button id="closeAddProjectBtn" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <p class="muted">
+        AgentsManager 已自动识别本机 Codex 与 Antigravity 的活跃项目；如需纳入新目录，可在此手动登记。
+      </p>
+      <label>
+        <span>项目名称</span>
+        <input id="newProjNameInput" placeholder="例如：AgentsManager" required />
+      </label>
+      <label>
+        <span>本地目录路径</span>
+        <input id="newProjPathInput" placeholder="输入本地项目的绝对路径" required />
+      </label>
+      <div class="form-actions">
+        <button class="btn btn-primary" type="submit">保存项目</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 配额设置弹窗 -->
+  <dialog id="quotaSettingsDialog" class="modal">
+    <form id="quotaSettingsForm" class="stack-form">
+      <div class="panel-header">
+        <h2>配额预警阈值与手动校准</h2>
+        <button id="closeQuotaModalBtn" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <p class="muted">
+        配置低配额预警阈值（默认 15%），或为 Codex / Antigravity 设置预估轮次上限与手动剩余百分比覆盖值。
+      </p>
+
+      <div class="form-grid-2">
+        <label>
+          <span>目标 Agent</span>
+          <select id="qsAgentSelect">
+            <option value="codex">Codex (codex)</option>
+            <option value="agy">Antigravity (agy)</option>
+          </select>
+        </label>
+        <label>
+          <span>低配额预警阈值 (%)</span>
+          <input id="qsWarnThreshold" type="number" min="1" max="99" step="1" value="15" />
+        </label>
+      </div>
+
+      <div class="form-grid-2">
+        <label>
+          <span>5 小时窗口预估轮次上限（可选）</span>
+          <input id="qsFiveHourLimit" type="number" min="1" placeholder="例如 80" />
+        </label>
+        <label>
+          <span>7 天每周预估轮次上限（可选）</span>
+          <input id="qsWeeklyLimit" type="number" min="1" placeholder="例如 600" />
+        </label>
+      </div>
+
+      <div class="form-grid-2">
+        <label>
+          <span>手动覆盖 5h 剩余百分比（可选）</span>
+          <input id="qsOverride5h" type="number" min="0" max="100" step="0.1" placeholder="留空表示自动读取" />
+        </label>
+        <label>
+          <span>手动覆盖 7d 剩余百分比（可选）</span>
+          <input id="qsOverride7d" type="number" min="0" max="100" step="0.1" placeholder="留空表示自动读取" />
+        </label>
+      </div>
+
+      <div class="form-actions">
+        <button class="btn btn-primary" type="submit">保存设置</button>
+        <button id="clearOverrideBtn" class="btn btn-secondary" type="button">清除手动覆盖</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,3 @@
+- insert:
+    - id: agents-manager-desktop
+      name: dsh-agents-manager-desktop
