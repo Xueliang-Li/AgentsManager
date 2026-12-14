@@ -7,6 +7,9 @@ const { createRepository } = require('../src/store/repository');
 const { createAdapterRegistry } = require('../src/adapters/registry');
 const { createAgyAdapter } = require('../src/adapters/agy-adapter');
 const { createWorkflowService } = require('../src/workflows/workflow-service');
+const { createPlanScheduleRepo } = require('../src/store/plan-schedule-repo');
+const { createSchedulerEngine } = require('../src/scheduler/scheduler-engine');
+const { createPlanService } = require('../src/plans/plan-service');
 const { handleJsonRpcMessage } = require('../src/mcp/protocol');
 const { createMcpHandler } = require('../src/mcp/tools');
 
@@ -80,10 +83,40 @@ describe('MCP protocol & tools', () => {
     });
 
     workflowService = createWorkflowService({ repo, registry, getQuotaReport });
+    const planScheduleRepo = createPlanScheduleRepo(db);
+    const schedulerEngine = createSchedulerEngine({
+      planScheduleRepo,
+      getQuotaReport,
+      dispatchTurn: async (params) => {
+        const adapter = registry.require(params.agent);
+        const run = repo.createRun({
+          agent: params.agent,
+          projectPath: params.projectPath || '',
+          sessionId: params.sessionId || null,
+          mode: params.mode || 'ask',
+          sandbox: params.sandbox || 'read-only',
+          prompt: params.prompt,
+          status: 'running',
+        });
+        const res = await adapter.runTurn({ runId: run.id, ...params });
+        const updated = repo.updateRun(run.id, {
+          status: res.status,
+          sessionId: res.sessionId || run.sessionId,
+          outputText: res.outputText || '',
+          finishedAt: new Date().toISOString(),
+        });
+        return { run: updated };
+      },
+    });
+    const planService = createPlanService({ planScheduleRepo, schedulerEngine, getQuotaReport });
+    schedulerEngine.setPlanTicker((ctx) => planService.tickPlans(ctx));
+
     handlerOptions = {
       repo,
       registry,
       workflowService,
+      schedulerEngine,
+      planService,
       getQuotaReport,
       maxDepth: 3,
     };
@@ -335,5 +368,76 @@ describe('MCP protocol & tools', () => {
     const completeData = JSON.parse(completeRes.result.content[0].text);
     assert.equal(completeData.run.status, 'succeeded');
     assert.equal(completeData.workflowSync.workflow.status, 'completed');
+  });
+
+  it('schedules single dispatches and orchestrates multi-task plans via MCP tools', async () => {
+    const list = await rpc('tools/list', {}, 20);
+    const names = list.result.tools.map((t) => t.name);
+    for (const toolName of [
+      'hub_schedule_dispatch',
+      'hub_list_schedules',
+      'hub_cancel_schedule',
+      'hub_plan_create',
+      'hub_plan_status',
+      'hub_plan_control',
+    ]) {
+      assert.ok(names.includes(toolName), `Missing MCP tool ${toolName}`);
+    }
+
+    const schedRes = await rpc('tools/call', {
+      name: 'hub_schedule_dispatch',
+      arguments: {
+        label: '定时审阅',
+        agent: 'codex',
+        projectPath: 'C:\\Example\\Projects\\AgentsManager',
+        model: 'gpt-6.2-sol',
+        prompt: 'Check quota later',
+        triggerType: 'at_time',
+        runAt: '2026-12-14T20:00:00.000Z',
+        onQuotaShortage: 'auto_fallback',
+        fallback: { agent: 'agy', model: 'gemini-4-pro' },
+      },
+    }, 21);
+    assert.equal(schedRes.result.isError, false);
+    const schedJob = JSON.parse(schedRes.result.content[0].text).job;
+    assert.equal(schedJob.status, 'scheduled');
+
+    const listed = await rpc('tools/call', { name: 'hub_list_schedules', arguments: {} }, 22);
+    assert.equal(JSON.parse(listed.result.content[0].text).jobs.length, 1);
+
+    const cancelled = await rpc('tools/call', {
+      name: 'hub_cancel_schedule',
+      arguments: { jobId: schedJob.id },
+    }, 23);
+    assert.equal(JSON.parse(cancelled.result.content[0].text).job.status, 'cancelled');
+
+    const planCreated = await rpc('tools/call', {
+      name: 'hub_plan_create',
+      arguments: {
+        title: 'MCP 写入的多步计划',
+        goal: '验证 MCP 一键编排',
+        specSummary: 'Spec 摘要',
+        defaultProjectPath: 'C:\\Example\\Projects\\AgentsManager',
+        tasks: [
+          { title: '步骤 1', prompt: '执行第一步', agent: 'codex', model: 'gpt-6.2-sol' },
+          { title: '步骤 2', prompt: '执行第二步', agent: 'agy', sessionId: '@from:prev' },
+        ],
+      },
+    }, 24);
+    assert.equal(planCreated.result.isError, false);
+    const planPayload = JSON.parse(planCreated.result.content[0].text);
+    assert.equal(planPayload.tasks.length, 2);
+
+    const started = await rpc('tools/call', {
+      name: 'hub_plan_control',
+      arguments: { planId: planPayload.plan.id, action: 'start' },
+    }, 25);
+    assert.equal(JSON.parse(started.result.content[0].text).plan.status, 'running');
+
+    const status = await rpc('tools/call', {
+      name: 'hub_plan_status',
+      arguments: { planId: planPayload.plan.id },
+    }, 26);
+    assert.equal(JSON.parse(status.result.content[0].text).plan.id, planPayload.plan.id);
   });
 });

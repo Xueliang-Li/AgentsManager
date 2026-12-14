@@ -199,4 +199,20 @@ describe('SQLite store & repository', () => {
     assert.equal(reloaded.warnThresholdPct, 20);
     assert.equal(reloaded.fiveHourLimit, 120);
   });
+
+  it('does not overwrite a custom renamed discovered project name with a default folder basename', () => {
+    const first = repo.upsertProject({
+      name: '其他',
+      path: 'C:\\Example\\Projects\\Codex',
+      source: 'discovered',
+    });
+    assert.equal(first.name, '其他');
+
+    const second = repo.upsertProject({
+      name: 'Codex',
+      path: 'C:\\Example\\Projects\\Codex',
+      source: 'discovered',
+    });
+    assert.equal(second.name, '其他');
+  });
 });

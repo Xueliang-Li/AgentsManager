@@ -1,6 +1,6 @@
 {
   "name": "agents-manager",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Local orchestration and MCP for Codex, Antigravity, and DeepSeek Harness",
   "type": "commonjs",
   "main": "src/server.js",

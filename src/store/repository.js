@@ -194,11 +194,15 @@ function createRepository(db) {
     if (existing) {
       const providedName = name && name.trim();
       const defaultBaseName = path.basename(normalizedPath) || normalizedPath;
+      const isGenericBasename =
+        Boolean(providedName) && providedName.toLowerCase() === defaultBaseName.toLowerCase();
+      const existingIsCustom =
+        Boolean(existing.name) && existing.name.toLowerCase() !== defaultBaseName.toLowerCase();
       const shouldUpdateName =
         Boolean(providedName) &&
         (source === 'manual' ||
-          existing.source !== 'manual' ||
-          existing.name === defaultBaseName);
+          (existing.source !== 'manual' && !(existingIsCustom && isGenericBasename)) ||
+          !existingIsCustom);
       const nextName = shouldUpdateName ? providedName : existing.name;
       const nextSource = preserveSource
         ? existing.source

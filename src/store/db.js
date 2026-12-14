@@ -82,6 +82,100 @@ CREATE TABLE IF NOT EXISTS quota_settings (
   manual_override_json TEXT,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS plans (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  goal TEXT NOT NULL DEFAULT '',
+  spec_summary TEXT NOT NULL DEFAULT '',
+  spec_artifact_id TEXT,
+  default_project_path TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'draft',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_plans_status ON plans(status);
+CREATE INDEX IF NOT EXISTS idx_plans_updated_at ON plans(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS plan_tasks (
+  id TEXT PRIMARY KEY,
+  plan_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  depends_on_json TEXT NOT NULL DEFAULT '[]',
+  agent TEXT NOT NULL,
+  project_path TEXT NOT NULL DEFAULT '',
+  project_id TEXT,
+  session_id TEXT,
+  model TEXT,
+  reasoning_effort TEXT,
+  mode TEXT NOT NULL DEFAULT 'execute',
+  sandbox TEXT NOT NULL DEFAULT 'workspace-write',
+  fast_mode INTEGER NOT NULL DEFAULT 0,
+  require_reply INTEGER NOT NULL DEFAULT 1,
+  deepseek_desktop INTEGER NOT NULL DEFAULT 0,
+  trigger_type TEXT NOT NULL DEFAULT 'immediate',
+  run_at TEXT,
+  min_remaining_pct REAL,
+  on_quota_shortage TEXT NOT NULL DEFAULT 'wait_quota',
+  fallback_json TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  active_run_id TEXT,
+  resolved_session_id TEXT,
+  used_fallback INTEGER NOT NULL DEFAULT 0,
+  next_check_at TEXT,
+  wait_reason TEXT,
+  output_summary TEXT NOT NULL DEFAULT '',
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT,
+  FOREIGN KEY (plan_id) REFERENCES plans(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_tasks_plan ON plan_tasks(plan_id, seq);
+CREATE INDEX IF NOT EXISTS idx_plan_tasks_status ON plan_tasks(status);
+
+CREATE TABLE IF NOT EXISTS scheduled_jobs (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL DEFAULT '',
+  agent TEXT NOT NULL,
+  project_path TEXT NOT NULL DEFAULT '',
+  project_id TEXT,
+  session_id TEXT,
+  model TEXT,
+  reasoning_effort TEXT,
+  mode TEXT NOT NULL DEFAULT 'ask',
+  sandbox TEXT NOT NULL DEFAULT 'read-only',
+  fast_mode INTEGER NOT NULL DEFAULT 0,
+  require_reply INTEGER NOT NULL DEFAULT 0,
+  deepseek_desktop INTEGER NOT NULL DEFAULT 0,
+  prompt TEXT NOT NULL,
+  trigger_type TEXT NOT NULL DEFAULT 'at_time',
+  run_at TEXT,
+  min_remaining_pct REAL,
+  on_quota_shortage TEXT NOT NULL DEFAULT 'wait_quota',
+  fallback_json TEXT,
+  status TEXT NOT NULL DEFAULT 'scheduled',
+  active_run_id TEXT,
+  resolved_session_id TEXT,
+  used_fallback INTEGER NOT NULL DEFAULT 0,
+  next_check_at TEXT,
+  wait_reason TEXT,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_status ON scheduled_jobs(status);
+CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_next_check ON scheduled_jobs(next_check_at);
 `;
 
 function openDatabase(dbPath) {

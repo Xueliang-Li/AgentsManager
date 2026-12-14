@@ -147,6 +147,35 @@ codex mcp add agents-manager --url http://127.0.0.1:3847/mcp
 | `hub_workflow_status` | 查询工作流详情、审批状态与关联产物 |
 | `hub_list_inbox` | 查询排队等待 AGY 处理的 `inbox_pending` 任务 |
 | `hub_complete_inbox_run` | 完成 AGY Inbox 任务，自动保存产物并同步工作流至 `completed` |
+| `hub_schedule_dispatch` | 创建单次定时 / 等 5h 额度恢复发送任务，支持预设缺额度策略与备用模型/Agent |
+| `hub_list_schedules` | 列出当前定时与等额度待发队列 |
+| `hub_cancel_schedule` | 按 `jobId` 取消待发送的定时任务 |
+| `hub_plan_create` | 将讨论好的 Spec 摘要、目标与多步骤任务一键写入左侧「Plan 计划树」（每步可独立指定 `agy`/`codex`/`deepseek`、模型、项目、会话或 `@from:prev`、依赖、定时与备用模型） |
+| `hub_plan_status` | 查询指定多任务 Plan 的各步骤状态、等待原因与产出摘要（省略 `planId` 则列出全部计划） |
+| `hub_plan_control` | 控制整份计划（`start`/`pause`/`cancel`）或单个步骤（`run_now`/`retry`/`use_fallback`/`force_primary`/`wait_quota`/`skip`/`cancel`） |
+
+### Spec → Plan 协同执行约定（给 Agent 的标准用法）
+
+在聊天输入框点击 **「✦ Spec」** 开关后，前端会自动按当前 AgentsManager 安装路径在提示词开头注入：
+「`使用本地的<AgentsManager本地路径>工具，阅读其使用文档以执行spec。`」。当 Agent 收到该指令时，应按以下步骤协作：
+
+1. **先讨论对齐 Spec 与目标**：与用户澄清需求边界、设计方案和验收标准，避免未经确认直接大规模改动。
+2. **查询当前额度、项目与会话**：调用 `hub_get_quota`、`hub_list_projects`、`hub_list_sessions`（或访问 `http://127.0.0.1:3847/api/quota`、`/api/models?agent=codex|agy|deepseek`）了解三端剩余额度、5h 重置时间及可用模型。
+3. **写入结构化多任务 Plan**：方案敲定后，调用 `hub_plan_create`（或 `POST http://127.0.0.1:3847/api/plans`）写入计划：
+   - 必填：`title`、`goal`、`specSummary`、`defaultProjectPath`、`tasks[]`；
+   - 每条任务明确指定：`title`、`prompt`、`agent`（`codex` / `agy` / `deepseek`）、`model`、`reasoningEffort`、`mode`（`execute`/`review`/`ask`）、`sandbox`、`projectPath`、`sessionId`（留空新建、已有会话 ID，或 `@from:prev` 续接上一步会话）、`dependsOn`（省略默认串行上一步；`[]` 表示独立并行）；
+   - 定时与缺额度策略：`triggerType`（`immediate` / `at_time` / `quota_ready` / `time_and_quota`）、`runAt`（ISO 时间）、`minRemainingPct`、`onQuotaShortage`（`auto_fallback` / `wait_quota` / `pause_confirm`）与 `fallback`（`{ agent, model, reasoningEffort }`）。
+4. **交由用户检查并启动**：默认 `autoStart: false`，写入后计划会立即出现在 AgentsManager 左侧「**Plan 计划树**」中，用户确认或点「▶ 执行」即可开始自动推进，各步骤 AI 输出将带对应头像实时呈现在右侧对话流中。
+
+### 会话锁自动接管与三端会话历史同步
+
+- **自动会话锁处理**：
+  - 当 Codex 桌面端正打开某个会话时（`already has an active writer`），`ask` / `execute` 模式会自动切换至官方 `codex queue --thread <id>` 投递并等待本轮回复；`review` 只读审阅模式会保持严格只读边界并给出清晰中文提示。
+  - 当 DSH 桌面端正打开某个会话且已启用桌面桥接时（`DSH_SESSION_BUSY`），会自动转交 DSH 桌面桥接续聊。
+- **三端独立项目树与只读历史同步**：
+  - 左侧「项目与会话」提供 `AGY / Codex / DSH` 三端独立页签，严格按各自客户端原生项目与活跃会话同步（不混入无头 CLI 测试残留或已归档会话）。
+  - 点击任意已有会话时，通过只读接口 `GET /api/sessions/history` 同步加载对应客户端本地对话记录并按时间轴呈现。
+- **Windows 下 AGY MCP 建议**：常驻 Sidecar 运行时，推荐通过 `agy mcp add -t http agents-manager http://127.0.0.1:3847/mcp` 使用 Streamable HTTP MCP，避免 CLI 每次查询额度时拉起 stdio 子进程。
 
 向已被 Codex 桌面端持有的本地会话提问时，`hub_dispatch` 支持 `useSessionQueue: true`。指定该会话的 `sessionId`，使用 `mode: "ask"`，沿用会话自身的模型与权限。AgentsManager 使用 `codex queue` 投递，按请求编号从会话日志回读本轮回复。正常只读审阅仍使用独立的 `codex exec` 沙箱。
 

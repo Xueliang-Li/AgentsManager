@@ -241,3 +241,159 @@ test('does not submit an SDK prompt unless the requested permission is confirmed
   await assert.rejects(runDshSdkTurn(child, sdkOptions), /未确认所选沙箱权限/);
   assert.deepEqual(requests.map((frame) => frame.method), ['initialize', 'session/resume', 'session/query', 'shutdown']);
 });
+
+test('automatically falls back to DSH desktop bridge when a locked session is owned by the connected desktop', async () => {
+  let desktopCalls = 0;
+  const events = [];
+  const adapter = createDeepSeekAdapter({
+    dshBin: 'dsh-test.exe',
+    apiKey: 'fixture-key',
+    desktop: {
+      catalog: async () => [{ name: 'Demo', path: 'D:\\Demo', sessionIds: ['dsh-busy-live'] }],
+      run: async (body) => {
+        desktopCalls += 1;
+        assert.equal(body.sessionId, 'dsh-busy-live');
+        assert.equal(body.sandbox, 'read-only');
+        return { status: 'succeeded', sessionId: 'dsh-busy-live', outputText: 'Desktop bridge reply!' };
+      },
+    },
+    spawnFn: () => {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.stdin = new PassThrough();
+      child.stdin.resume();
+      child.stdin.on('end', () => {
+        child.stderr.end('dsh: session "dsh-busy-live" is already owned by an active write handle');
+        child.stdout.end();
+        child.emit('close', 1);
+      });
+      return child;
+    },
+  });
+
+  const result = await adapter.runTurn({
+    runId: 'run_dsh_lock_1',
+    sessionId: 'dsh-busy-live',
+    mode: 'ask',
+    prompt: '继续讨论',
+    onEvent: (evt) => events.push(evt),
+  });
+  assert.equal(desktopCalls, 1);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.outputText, 'Desktop bridge reply!');
+  assert.equal(result.delivery, 'deepseek_desktop');
+  assert.equal(result.lockFallback, true);
+  assert.ok(events.some((e) => e.type === 'deepseek_desktop_fallback'));
+});
+
+test('syncs DSH workspaces and hides orphan or archived sessions using storages/workspace.json', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'am-dsh-ws-'));
+  const notesDir = path.join(home, 'Notes');
+  const dshDir = path.join(home, 'DSH');
+  const storagesDir = path.join(home, 'storages');
+  const projCacheDir = path.join(storagesDir, 'session_projcache', 'sessions');
+  fs.mkdirSync(notesDir, { recursive: true });
+  fs.mkdirSync(dshDir, { recursive: true });
+  fs.mkdirSync(projCacheDir, { recursive: true });
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const addSession = (id, cwd, title) => {
+    const dir = path.join(home, 'sessions', 'ws-key', id);
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'session.v4.jsonl.zstd');
+    const header = { type: 'session', id, cwd, version: 4, createdAt: 100 };
+    fs.writeFileSync(file, zstdCompressSync(`${JSON.stringify(header)}\n`));
+    fs.writeFileSync(
+      path.join(projCacheDir, `${encodeURIComponent(id)}.json`),
+      JSON.stringify({ record: { identity: { createdAt: 100 }, rows: { title: { val: title } } } })
+    );
+  };
+
+  addSession('sess-active', dshDir, '示例余额查询原理');
+  addSession('sess-archived', dshDir, '旧归档对话');
+  addSession('sess-orphan-test', dshDir, 'SDK_STANDARD_CONTEXT');
+  addSession('sess-notes', notesDir, '示例对话');
+
+  fs.writeFileSync(
+    path.join(storagesDir, 'workspace.json'),
+    JSON.stringify({
+      unit: { name: 'workspace', version: 2 },
+      global: {
+        workspaceIds: ['ws-dsh', 'ws-notes'],
+        archivedSessionIds: ['sess-archived'],
+      },
+      tables: {
+        workspaces: {
+          'ws-notes': { path: notesDir, title: 'Dialogue', sessionIds: ['sess-notes'] },
+          'ws-dsh': { path: dshDir, title: 'DSH', sessionIds: ['sess-active', 'sess-archived'] },
+        },
+      },
+    })
+  );
+
+  const adapter = createDeepSeekAdapter({ dshHome: home, desktop: { catalog: async () => null } });
+  const projects = await adapter.discoverProjects();
+  assert.deepEqual(
+    projects.map((p) => ({ name: p.name, path: p.path })),
+    [
+      { name: 'DSH', path: dshDir },
+      { name: 'Dialogue', path: notesDir },
+    ]
+  );
+
+  const activeOnly = adapter.listSessions({ workspaceOnly: true });
+  assert.deepEqual(activeOnly.map((s) => s.sessionId).sort(), ['sess-active', 'sess-notes']);
+  assert.equal(activeOnly.find((s) => s.sessionId === 'sess-notes').projectName, 'Dialogue');
+
+  const withArchived = adapter.listSessions({ workspaceOnly: true, includeArchived: true });
+  assert.ok(withArchived.some((s) => s.sessionId === 'sess-archived' && s.archived === true));
+  assert.ok(!withArchived.some((s) => s.sessionId === 'sess-orphan-test'));
+});
+
+test('keeps explicit DSH desktop/workspace.json projects even when directory was moved and labels untitled drafts cleanly', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'am-dsh-moved-'));
+  const existingDir = path.join(home, 'DSH');
+  const movedDir = path.join(home, 'MovedWorkspace');
+  const storagesDir = path.join(home, 'storages');
+  fs.mkdirSync(existingDir, { recursive: true });
+  fs.mkdirSync(storagesDir, { recursive: true });
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  fs.writeFileSync(
+    path.join(storagesDir, 'workspace.json'),
+    JSON.stringify({
+      unit: { name: 'workspace', version: 2 },
+      global: { workspaceIds: ['ws-1', 'ws-moved'], archivedSessionIds: [] },
+      tables: {
+        workspaces: {
+          'ws-1': { path: existingDir, title: 'DSH', sessionIds: ['session-11111111-aaaa'] },
+          'ws-moved': { path: movedDir, title: 'MovedNotes', sessionIds: ['session-22222222-bbbb'] },
+        },
+      },
+    })
+  );
+
+  const adapter = createDeepSeekAdapter({
+    dshHome: home,
+    desktop: {
+      catalog: async () => [
+        { name: 'DSH', path: existingDir, sessionIds: ['session-11111111-aaaa'] },
+        { name: 'MovedNotes', path: movedDir, sessionIds: ['session-22222222-bbbb'] },
+      ],
+    },
+  });
+
+  const projects = await adapter.discoverProjects();
+  assert.deepEqual(
+    projects.map((p) => ({ name: p.name, path: p.path, available: p.projectAvailable })),
+    [
+      { name: 'DSH', path: existingDir, available: true },
+      { name: 'MovedNotes', path: movedDir, available: false },
+    ]
+  );
+
+  const desktopSessions = await adapter.listDesktopSessions();
+  assert.equal(desktopSessions.length, 2);
+  assert.ok(desktopSessions.every((s) => s.title && !s.title.startsWith('session-')));
+});

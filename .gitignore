@@ -16,3 +16,6 @@ AIreadme.md
 *.sqlite-shm
 *.sqlite-wal
 node_modules/
+.playwright-cli/
+docs/superpowers/
+*.tgz

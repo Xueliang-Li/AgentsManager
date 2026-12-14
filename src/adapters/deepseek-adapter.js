@@ -8,9 +8,10 @@ const { execFileSync, spawn } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const { readWhaleLedger, summarizeWhaleLedger } = require('../quota/deepseek-whale-ledger');
 const { normalizeProjectPath } = require('../store/repository');
-const { readDshSessionCatalog, isExistingDirectory } = require('./dsh-session-catalog');
+const { readDshSessionCatalog, readDshWorkspaceStore, isExistingDirectory } = require('./dsh-session-catalog');
 const { runDshSdkTurn } = require('./dsh-sdk-turn');
 const { createDshDesktopClient } = require('./dsh-desktop-client');
+const { readDeepSeekSessionHistory } = require('./session-history');
 
 const MODELS = [
   { id: 'deepseek-flash', label: 'DeepSeek Flash' },
@@ -120,18 +121,70 @@ function createDeepSeekAdapter({ repo, apiKey = process.env.DEEPSEEK_API_KEY, ds
     return catalog;
   }
 
+  function formatFallbackDshTitle(sessionId) {
+    const clean = String(sessionId || '').replace(/^session-/i, '').trim();
+    return clean ? `新会话 (${clean.slice(0, 6)})` : '新会话';
+  }
+
   async function discoverProjects() {
     const projects = new Map();
-    for (const session of getCatalog()) {
-      const key = session.projectPath.toLowerCase();
-      if (session.projectAvailable && !projects.has(key)) {
-        projects.set(key, { name: session.projectName, path: session.projectPath, lastUsedAt: session.updatedAt });
+    const liveWorkspaces = await desktop.catalog();
+    const workspaceStore = readDshWorkspaceStore(dshHome);
+
+    if (Array.isArray(liveWorkspaces) && liveWorkspaces.length > 0) {
+      // Preserve live DSH Desktop sidebar ordering and keep moved-folder workspaces visible too
+      for (const workspace of liveWorkspaces) {
+        const normPath = normalizeProjectPath(workspace.path);
+        const key = normPath.toLowerCase();
+        if (!key) continue;
+        projects.set(key, {
+          path: normPath,
+          name: workspace.name || path.basename(normPath) || normPath,
+          projectAvailable: isExistingDirectory(normPath),
+          deepseekDesktop: true,
+        });
       }
+      // Keep any additional local catalog projects only if no workspace.json exists (back-compat for tests)
+      if (!workspaceStore) {
+        for (const session of getCatalog()) {
+          const key = session.projectPath.toLowerCase();
+          if (session.projectAvailable && !projects.has(key)) {
+            projects.set(key, {
+              name: session.projectName,
+              path: session.projectPath,
+              projectAvailable: true,
+              lastUsedAt: session.updatedAt,
+            });
+          }
+        }
+      }
+      return [...projects.values()];
     }
-    for (const workspace of await desktop.catalog() || []) {
-      const key = normalizeProjectPath(workspace.path).toLowerCase();
-      if (!key || !isExistingDirectory(workspace.path)) continue;
-      projects.set(key, { ...projects.get(key), path: workspace.path, name: workspace.name, deepseekDesktop: true });
+
+    if (workspaceStore && workspaceStore.workspaces.length > 0) {
+      for (const ws of workspaceStore.workspaces) {
+        const key = ws.path.toLowerCase();
+        if (!projects.has(key)) {
+          projects.set(key, {
+            name: ws.name,
+            path: ws.path,
+            projectAvailable: ws.available,
+            lastUsedAt: ws.updatedAt,
+          });
+        }
+      }
+    } else {
+      for (const session of getCatalog()) {
+        const key = session.projectPath.toLowerCase();
+        if (session.projectAvailable && !projects.has(key)) {
+          projects.set(key, {
+            name: session.projectName,
+            path: session.projectPath,
+            projectAvailable: true,
+            lastUsedAt: session.updatedAt,
+          });
+        }
+      }
     }
     return [...projects.values()];
   }
@@ -142,7 +195,14 @@ function createDeepSeekAdapter({ repo, apiKey = process.env.DEEPSEEK_API_KEY, ds
     return session?.projectPath || run?.projectPath || '';
   }
 
-  function listSessions({ projectPath, limit = 50 } = {}) {
+  function listSessions({
+    projectPath,
+    limit = 50,
+    includeArchived = false,
+    hideUntitled = false,
+    onlyAvailable = false,
+    workspaceOnly = false,
+  } = {}) {
     const sessions = new Map(getCatalog().map((entry) => [entry.sessionId, entry]));
     const runs = repo?.listRuns({ agent: 'deepseek', status: 'succeeded', limit: Math.max(100, limit * 3) }) || [];
     for (const run of runs) {
@@ -158,21 +218,81 @@ function createDeepSeekAdapter({ repo, apiKey = process.env.DEEPSEEK_API_KEY, ds
       });
     }
     const filter = normalizeProjectPath(projectPath).toLowerCase();
-    return [...sessions.values()].filter((session) => !filter || session.projectPath.toLowerCase() === filter)
+    const workspaceStore = readDshWorkspaceStore(dshHome);
+
+    if (workspaceOnly && workspaceStore && workspaceStore.workspaces.length > 0) {
+      const list = [];
+      for (const ws of workspaceStore.workspaces) {
+        if (onlyAvailable && !ws.available) continue;
+        if (filter && ws.path.toLowerCase() !== filter) continue;
+        for (const sid of ws.sessionIds) {
+          const archived = workspaceStore.archivedSessionIds.has(sid);
+          if (!includeArchived && archived) continue;
+          const cat = sessions.get(sid);
+          const title = cat?.title || '';
+          if (hideUntitled && !String(title).trim()) continue;
+          list.push({
+            ...cat,
+            sessionId: sid,
+            projectPath: ws.path,
+            projectName: ws.name,
+            projectAvailable: ws.available,
+            archived,
+            title: title || formatFallbackDshTitle(sid),
+            updatedAt: cat?.updatedAt || ws.updatedAt || null,
+            source: 'deepseek_workspace',
+            requiresDesktop: Boolean(cat?.agentPreset && !SDK_PRESETS.has(cat.agentPreset)),
+          });
+        }
+      }
+      return list
+        .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+        .slice(0, limit);
+    }
+
+    return [...sessions.values()]
+      .filter((session) => !filter || session.projectPath.toLowerCase() === filter)
+      .filter((session) => !onlyAvailable || session.projectAvailable !== false)
+      .filter((session) => !hideUntitled || Boolean(session.title && String(session.title).trim()))
+      .filter((session) => includeArchived || !workspaceStore?.archivedSessionIds?.has(session.sessionId))
       .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))).slice(0, limit)
-      .map((session) => ({ ...session, requiresDesktop: Boolean(session.agentPreset && !SDK_PRESETS.has(session.agentPreset)) }));
+      .map((session) => ({
+        ...session,
+        archived: Boolean(workspaceStore?.archivedSessionIds?.has(session.sessionId)),
+        requiresDesktop: Boolean(session.agentPreset && !SDK_PRESETS.has(session.agentPreset)),
+      }));
   }
 
-  async function listDesktopSessions({ projectPath, limit = 50 } = {}) {
+  async function listDesktopSessions({ projectPath, includeArchived = false, limit = 50 } = {}) {
     const catalog = await desktop.catalog();
     if (!catalog) return [];
+    const workspaceStore = readDshWorkspaceStore(dshHome);
     const filter = normalizeProjectPath(projectPath).toLowerCase();
-    const sessions = new Map(listSessions({ limit: 1000 }).map((row) => [row.sessionId, row]));
-    return catalog.filter((workspace) => !filter || normalizeProjectPath(workspace.path).toLowerCase() === filter)
-      .flatMap((workspace) => workspace.sessionIds.map((sessionId) => ({
-        ...sessions.get(sessionId), sessionId, projectPath: workspace.path, projectName: workspace.name,
-        source: 'deepseek_desktop', projectAvailable: isExistingDirectory(workspace.path), requiresDesktop: false,
-      }))).sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))).slice(0, limit);
+    const sessions = new Map(listSessions({ includeArchived: true, limit: 1000 }).map((row) => [row.sessionId, row]));
+    return catalog
+      .filter((workspace) => !filter || normalizeProjectPath(workspace.path).toLowerCase() === filter)
+      .flatMap((workspace) => {
+        const normPath = normalizeProjectPath(workspace.path);
+        const avail = isExistingDirectory(normPath);
+        return (workspace.sessionIds || [])
+          .filter((sessionId) => includeArchived || !workspaceStore?.archivedSessionIds?.has(sessionId))
+          .map((sessionId) => {
+            const existing = sessions.get(sessionId);
+            return {
+              ...existing,
+              sessionId,
+              projectPath: normPath,
+              projectName: workspace.name,
+              title: existing?.title || formatFallbackDshTitle(sessionId),
+              archived: Boolean(workspaceStore?.archivedSessionIds?.has(sessionId)),
+              source: 'deepseek_desktop',
+              projectAvailable: avail,
+              requiresDesktop: false,
+            };
+          });
+      })
+      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+      .slice(0, limit);
   }
 
   async function getDesktopStatus() {
@@ -231,7 +351,7 @@ function createDeepSeekAdapter({ repo, apiKey = process.env.DEEPSEEK_API_KEY, ds
     const failure = (detail, code) => {
       const diagnostic = String(detail || '');
       if (/already owned by an active write handle/i.test(diagnostic)) {
-        return result('failed', '这个 DeepSeek 会话正由 DSH 桌面端或另一个任务打开。可释放原会话后重试，或在同项目另开会话。', '', 'DSH_SESSION_BUSY');
+        return result('failed', '这个 DeepSeek 会话正由 DSH 桌面端或另一个任务打开（会话锁占用）。可打开 DSH 桌面桥接自动接管、释放原会话后重试，或在同项目另开会话。', '', 'DSH_SESSION_BUSY');
       }
       if (/one-shot runner does not compose|unknown agent preset|preset.+patch\.yml.+(?:not found|ENOENT)/i.test(diagnostic)) {
         return result('failed', '当前 DSH 运行时无法加载原会话预设。可在 DSH 桌面端续聊，或在同项目另开会话。', '', 'DSH_PRESET_UNAVAILABLE');
@@ -350,30 +470,67 @@ function createDeepSeekAdapter({ repo, apiKey = process.env.DEEPSEEK_API_KEY, ds
     }
   }
 
+  async function runViaDesktop(request, { lockFallback = false } = {}) {
+    const { runId, sessionId, projectPath, model, mode, sandbox, prompt, signal } = request;
+    const permission = mode === 'review' ? 'read-only' : sandbox || (mode === 'execute' ? 'workspace-write' : 'read-only');
+    const deadline = AbortSignal.timeout(timeoutMs);
+    try {
+      const result = await desktop.run(
+        { runId, sessionId, projectPath, model, sandbox: permission, prompt },
+        signal ? AbortSignal.any([signal, deadline]) : deadline
+      );
+      catalogExpiry = 0;
+      return { ...result, sandbox: permission, delivery: 'deepseek_desktop', ...(lockFallback ? { lockFallback: true } : {}) };
+    } catch (error) {
+      return {
+        status: signal?.aborted ? 'cancelled' : 'failed',
+        sessionId,
+        sandbox: permission,
+        errorMessage: signal?.aborted ? '已停止等待 DSH 桌面回复。' : `DSH 桌面派发失败：${error.message}`,
+      };
+    }
+  }
+
+  async function tryDesktopLockFallback(request, harnessResult) {
+    if (!request.sessionId || request.deepseekDesktop === false) return harnessResult;
+    if (harnessResult.status !== 'failed' || !['DSH_SESSION_BUSY', 'DSH_PRESET_UNAVAILABLE'].includes(harnessResult.errorCode)) {
+      return harnessResult;
+    }
+    const workspaces = await desktop.catalog().catch(() => null);
+    if (!Array.isArray(workspaces)) return harnessResult;
+    const ownedByDesktop = workspaces.some(
+      (ws) => Array.isArray(ws?.sessionIds) && ws.sessionIds.includes(request.sessionId)
+    );
+    if (!ownedByDesktop) return harnessResult;
+    request.onEvent?.({
+      runId: request.runId,
+      agent: 'deepseek',
+      type: 'deepseek_desktop_fallback',
+      text: '检测到该 DeepSeek 会话正由 DSH 桌面端打开（会话锁占用），已自动通过 DSH 桌面桥接无缝续聊...',
+    });
+    return runViaDesktop(request, { lockFallback: true });
+  }
+
   async function runTurn(request = {}) {
     if (request.deepseekDesktop === true) {
-      const { runId, sessionId, projectPath, model, mode, sandbox, prompt, signal } = request;
-      const permission = mode === 'review' ? 'read-only' : sandbox || (mode === 'execute' ? 'workspace-write' : 'read-only');
-      const deadline = AbortSignal.timeout(timeoutMs);
-      try {
-        const result = await desktop.run({ runId, sessionId, projectPath, model, sandbox: permission, prompt },
-          signal ? AbortSignal.any([signal, deadline]) : deadline);
-        catalogExpiry = 0;
-        return { ...result, sandbox: permission };
-      } catch (error) {
-        return { status: signal?.aborted ? 'cancelled' : 'failed', sessionId, sandbox: permission,
-          errorMessage: signal?.aborted ? '已停止等待 DSH 桌面回复。' : `DSH 桌面派发失败：${error.message}` };
-      }
+      return runViaDesktop(request);
     }
-    if (key) return runHarness(request, 'deepseek-official');
+    if (key) {
+      const res = await runHarness(request, 'deepseek-official');
+      return tryDesktopLockFallback(request, res);
+    }
     const account = await runHarness(request, 'deepseek-account');
     if (!request.sessionId && account.errorCode === DSH_ACCOUNT_NOT_SIGNED_IN) {
       return runHarness(request, 'deepseek-official');
     }
-    return account;
+    return tryDesktopLockFallback(request, account);
   }
 
-  return { id: 'deepseek', displayName: 'DeepSeek Harness', listModels, listSessions, discoverProjects,
+  function getSessionHistory({ sessionId, limit = 60 } = {}) {
+    return readDeepSeekSessionHistory({ dshHome, sessionId, limit });
+  }
+
+  return { id: 'deepseek', displayName: 'DeepSeek Harness', listModels, listSessions, getSessionHistory, discoverProjects,
     resolveSessionProjectPath, listDesktopSessions, getDesktopStatus, getBalance, runTurn };
 }
 

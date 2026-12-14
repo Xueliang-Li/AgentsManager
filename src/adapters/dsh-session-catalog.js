@@ -38,6 +38,53 @@ function isExistingDirectory(dir) {
   try { return Boolean(dir && fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()); } catch { return false; }
 }
 
+function readDshWorkspaceStore(home) {
+  if (!home) return null;
+  const file = path.join(home, 'storages', 'workspace.json');
+  if (!fs.existsSync(file)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const table = raw?.tables?.workspaces;
+    if (!table || typeof table !== 'object') return null;
+    const orderedIds = Array.isArray(raw?.global?.workspaceIds) ? raw.global.workspaceIds : [];
+    const seen = new Set();
+    const ids = [];
+    for (const id of [...orderedIds, ...Object.keys(table)]) {
+      if (id && !seen.has(id) && table[id]) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+    const archivedSessionIds = new Set(
+      Array.isArray(raw?.global?.archivedSessionIds) ? raw.global.archivedSessionIds.map(String) : []
+    );
+    const workspaces = [];
+    const sessionToWorkspace = new Map();
+    for (const id of ids) {
+      const ws = table[id];
+      const normPath = typeof ws.path === 'string' && ws.path.trim() ? normalizeProjectPath(ws.path) : '';
+      if (!normPath) continue;
+      const name = (typeof ws.title === 'string' && ws.title.trim()) || path.basename(normPath) || normPath;
+      const sessionIds = Array.isArray(ws.sessionIds) ? ws.sessionIds.map(String).filter(Boolean) : [];
+      const entry = {
+        id,
+        name,
+        path: normPath,
+        sessionIds,
+        available: isExistingDirectory(normPath),
+        updatedAt: ws.updatedAt || ws.createdAt || null,
+      };
+      workspaces.push(entry);
+      for (const sid of sessionIds) {
+        sessionToWorkspace.set(sid, entry);
+      }
+    }
+    return { workspaces, archivedSessionIds, sessionToWorkspace };
+  } catch {
+    return null;
+  }
+}
+
 function readDshSessionCatalog(home) {
   const root = path.join(home, 'sessions');
   const sessions = new Map();
@@ -78,4 +125,4 @@ function readDshSessionCatalog(home) {
   return [...sessions.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-module.exports = { readDshSessionCatalog, isExistingDirectory };
+module.exports = { readDshSessionCatalog, readDshWorkspaceStore, isExistingDirectory };

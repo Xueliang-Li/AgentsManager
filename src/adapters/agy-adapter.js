@@ -10,6 +10,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { normalizeProjectPath } = require('../store/repository');
 const { buildAgyQuotaSnapshot } = require('../quota/quota-advisor');
 const { findAgyCli, createAgyCliQueries } = require('./agy-cli');
+const { readAgySessionHistory } = require('./session-history');
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -395,10 +396,17 @@ function createAgyAdapter({
     };
   }
 
-  async function listSessions({ projectPath, projectId, includeArchived = false, limit = 50 } = {}) {
+  async function listSessions({
+    projectPath,
+    projectId,
+    includeArchived = false,
+    includeUnassigned = false,
+    limit = 50,
+  } = {}) {
     const catalog = readAgyLocalCatalog(agyDataDir, { includeArchived });
     const bySession = new Map();
     let liveCatalogLoaded = false;
+    const enforceProjectBinding = !includeUnassigned && catalog.projects.length > 0;
 
     // Determine target project match criteria (handles multi-path AGY projects seamlessly)
     const normalizedFilterPath = projectPath ? normalizeProjectPath(projectPath).toLowerCase() : null;
@@ -454,6 +462,9 @@ function createAgyAdapter({
             updatedAt: (conv.state && conv.state.updateTime) || (conv.metadata && conv.metadata.createTime) || null,
             source: 'agy_service',
           };
+          if (enforceProjectBinding && !entry.projectId && !entry.projectPath) {
+            continue;
+          }
           if (matchesFilter(entry)) {
             bySession.set(cid, entry);
           }
@@ -467,31 +478,45 @@ function createAgyAdapter({
     // 2. Local Antigravity conversation_summaries.db
     if (!liveCatalogLoaded) {
       for (const s of catalog.sessions) {
+        if (enforceProjectBinding && !s.projectId && !s.projectPath) continue;
         if (!matchesFilter(s)) continue;
         bySession.set(s.sessionId, s);
       }
     }
 
-    // 3. AgentsManager SQLite runs for AGY
-    if (repo) {
+    // 3. AgentsManager SQLite runs for AGY (only when live ConversationService wasn't loaded,
+    //    or caller explicitly asked for includeUnassigned so deleted/headless CLI tests never
+    //    pollute the live Antigravity Desktop sidebar!)
+    if (repo && (!liveCatalogLoaded || includeUnassigned)) {
       const runs = repo.listRuns({ agent: 'agy', limit: Math.max((Number(limit) || 50) * 3, 100) });
       for (const run of runs) {
         const fromCli = run.meta?.delivery === 'agy_cli';
         if (fromCli && run.status !== 'succeeded') continue;
         if (liveCatalogLoaded && !fromCli) continue;
         if (!run.sessionId || bySession.has(run.sessionId)) continue;
+        const normRunPath = run.projectPath ? normalizeProjectPath(run.projectPath).toLowerCase() : '';
+        const runProjMeta = normRunPath ? catalog.projectByPath.get(normRunPath) || null : null;
         const entry = {
           sessionId: run.sessionId,
-          projectId: null,
-          projectPath: run.projectPath,
-          projectName: run.projectPath ? path.basename(run.projectPath) : '',
-          workspacePaths: run.projectPath ? [run.projectPath] : [],
+          projectId: runProjMeta ? runProjMeta.agyProjectId : null,
+          projectPath: runProjMeta ? runProjMeta.path : run.projectPath,
+          projectName: runProjMeta
+            ? runProjMeta.name
+            : run.projectPath
+            ? path.basename(run.projectPath)
+            : '',
+          workspacePaths: runProjMeta
+            ? runProjMeta.aliasPaths
+            : run.projectPath
+            ? [run.projectPath]
+            : [],
           title:
             (run.prompt || '').split(/\r?\n/)[0].trim().slice(0, 80) ||
             `AGY 会话 ${run.sessionId}`,
           updatedAt: run.finishedAt || run.startedAt,
           source: fromCli ? 'agy_cli' : 'local_run',
         };
+        if (enforceProjectBinding && !entry.projectId && !entry.projectPath) continue;
         if (matchesFilter(entry)) {
           bySession.set(run.sessionId, entry);
         }
@@ -1176,6 +1201,14 @@ function createAgyAdapter({
     };
   }
 
+  function getSessionHistory({ sessionId, limit = 60 } = {}) {
+    return readAgySessionHistory({
+      agyDataDir,
+      sessionId,
+      limit,
+    });
+  }
+
   return {
     id: 'agy',
     displayName: 'Antigravity (AGY)',
@@ -1184,6 +1217,7 @@ function createAgyAdapter({
     discoverProjects,
     listModels,
     listSessions,
+    getSessionHistory,
     getQuotaSnapshot,
     listInboxRuns,
     completeInboxRun,

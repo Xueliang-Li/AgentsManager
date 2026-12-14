@@ -179,6 +179,7 @@ function loadCodexCatalog(codexHome = getDefaultCodexHome(), options = {}) {
   const includeArchived = Boolean(options.includeArchived);
   const includeUnassigned = Boolean(options.includeUnassigned);
   const includeSubagents = Boolean(options.includeSubagents);
+  const includeExec = Boolean(options.includeExec);
   const limit = options.limit ? Number(options.limit) : 100;
 
   const stateDbPath = codexHome ? path.join(codexHome, 'state_5.sqlite') : null;
@@ -279,8 +280,12 @@ function loadCodexCatalog(codexHome = getDefaultCodexHome(), options = {}) {
       .all();
 
     for (const row of rows) {
-      const isSubagent = Boolean(row.source && String(row.source).includes('subagent'));
+      const rawSource = String(row.source || '').trim();
+      const isSubagent = Boolean(rawSource && rawSource.includes('subagent'));
       if (!includeSubagents && isSubagent) continue;
+
+      const isExec = rawSource.toLowerCase() === 'exec';
+      if (!includeExec && isExec) continue;
 
       const isArchived = Boolean(row.archived);
       if (!includeArchived && isArchived) continue;
@@ -318,6 +323,7 @@ function loadCodexCatalog(codexHome = getDefaultCodexHome(), options = {}) {
 
       sessions.push({
         sessionId: String(row.id),
+        codexProjectId: resolvedProj ? resolvedProj.codexProjectId : null,
         projectPath: resolvedProj ? resolvedProj.path : rawCwd,
         projectName: resolvedProj ? resolvedProj.name : rawCwd ? path.basename(rawCwd) : '未归类',
         cwd: rawCwd,

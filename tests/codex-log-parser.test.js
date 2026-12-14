@@ -350,6 +350,7 @@ describe('codex-log-parser', () => {
     insThread.run('t-other-1', '生成示例动画页', 'raw', '\\\\?\\C:\\Example\\Alternate\\Codex', 'vscode', 0, 1796880030, 'gpt-6.2-sol', 'xhigh');
     insThread.run('t-guard', 'Guardian review', 'raw', '\\\\?\\C:\\Example\\Research\\DemoLab', '{"subagent":{"other":"guardian"}}', 0, 1796880040, 'codex-auto-review', 'medium');
     insThread.run('t-projless', '无项目历史', 'raw', '\\\\?\\C:\\Example\\Research\\DemoLab', 'vscode', 0, 1796880050, 'gpt-6.2-sol', 'xhigh');
+    insThread.run('t-exec-cli', 'AM_SMOKE_TEST', 'raw', '\\\\?\\C:\\Example\\Projects\\Codex', 'exec', 0, 1796880060, 'gpt-6.2-sol', 'low');
     sdb.close();
 
     const gdb = new DatabaseSync(path.join(codexHome, '.codex-global-state.sqlite'));
@@ -377,5 +378,9 @@ describe('codex-log-parser', () => {
 
     const withArchived = loadCodexCatalog(codexHome, { includeArchived: true });
     assert.ok(withArchived.sessions.some((s) => s.title === '归档演示任务'));
+    assert.ok(!withArchived.sessions.some((s) => s.title === 'AM_SMOKE_TEST'));
+
+    const withExec = loadCodexCatalog(codexHome, { includeExec: true });
+    assert.ok(withExec.sessions.some((s) => s.title === 'AM_SMOKE_TEST'));
   });
 });

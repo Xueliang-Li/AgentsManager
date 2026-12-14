@@ -61,7 +61,15 @@ describe('HTTP/SSE/MCP server', () => {
     assert.match(html, /AgentsManager/);
     assert.match(html, /data-theme="light"/);
     assert.match(html, /工作流审批台/);
+    assert.match(html, /计划编排台/);
     assert.match(html, /统一调度控制台/);
+    assert.match(html, /sidebarProjectTree/);
+    assert.match(html, /sidebarPlanTree/);
+    assert.match(html, /chatStream/);
+    assert.match(html, /specModeToggleBtn/);
+    assert.match(html, /使用本地的AgentsManager工具，阅读其使用文档以执行spec。/);
+    assert.match(html, /dispatchScheduleMode/);
+    assert.match(html, /scheduledJobsList/);
     assert.match(html, /共享产物缓存/);
     assert.match(html, /配额设置/);
     assert.match(html, /项目名称/);
@@ -85,6 +93,12 @@ describe('HTTP/SSE/MCP server', () => {
     const js = await jsRes.text();
     assert.match(js, /'light'/);
     assert.doesNotMatch(js, /innerHTML|outerHTML|insertAdjacentHTML/);
+
+    const plannerRes = await fetch(`${baseUrl}/planner.js`);
+    assert.equal(plannerRes.status, 200);
+    assert.match(plannerRes.headers.get('content-type'), /javascript/);
+    const plannerJs = await plannerRes.text();
+    assert.doesNotMatch(plannerJs, /innerHTML|outerHTML|insertAdjacentHTML/);
   });
 
   it('exposes quota, projects, artifacts, workflows, AGY inbox dispatch + SSE stream, and /mcp', async () => {
@@ -274,5 +288,97 @@ describe('HTTP/SSE/MCP server', () => {
 
     const codexProjs = (await (await fetch(`${baseUrl}/api/projects?agent=codex`)).json()).projects;
     assert.deepEqual(codexProjs.map((p) => p.name), ['其他']);
+  });
+
+  it('exposes /api/schedules and /api/plans REST endpoints for scheduled dispatch and multi-task plan orchestration', async () => {
+    const schedCreate = await fetch(`${baseUrl}/api/schedules`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        label: '等额度恢复发 Codex',
+        agent: 'codex',
+        projectPath: 'C:\\Example\\Projects\\AgentsManager',
+        model: 'gpt-6.2-sol',
+        prompt: 'Scheduled test prompt',
+        triggerType: 'at_time',
+        runAt: '2026-12-14T22:00:00.000Z',
+        onQuotaShortage: 'wait_quota',
+      }),
+    });
+    assert.equal(schedCreate.status, 201);
+    const { job } = await schedCreate.json();
+    assert.equal(job.status, 'scheduled');
+
+    const schedList = await (await fetch(`${baseUrl}/api/schedules`)).json();
+    assert.equal(schedList.jobs.length, 1);
+
+    const schedCancel = await fetch(`${baseUrl}/api/schedules/${job.id}/cancel`, { method: 'POST' });
+    assert.equal(schedCancel.status, 200);
+    assert.equal((await schedCancel.json()).job.status, 'cancelled');
+
+    const planCreate = await fetch(`${baseUrl}/api/plans`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'API 多任务计划测试',
+        goal: '验证 REST 编排接口',
+        specSummary: 'Spec 概要',
+        defaultProjectPath: 'C:\\Example\\Projects\\AgentsManager',
+        tasks: [
+          {
+            title: '步骤一',
+            prompt: '做第一步',
+            agent: 'codex',
+            model: 'gpt-6.2-sol',
+            onQuotaShortage: 'auto_fallback',
+            fallback: { agent: 'deepseek', model: 'deepseek-v4-pro' },
+          },
+          {
+            title: '步骤二',
+            prompt: '做第二步',
+            agent: 'agy',
+            triggerType: 'quota_ready',
+            onQuotaShortage: 'pause_confirm',
+          },
+        ],
+      }),
+    });
+    assert.equal(planCreate.status, 201);
+    const createdPlan = await planCreate.json();
+    assert.equal(createdPlan.plan.status, 'draft');
+    assert.equal(createdPlan.tasks.length, 2);
+
+    const planList = await (await fetch(`${baseUrl}/api/plans`)).json();
+    assert.equal(planList.plans.length, 1);
+    assert.equal(planList.plans[0].progress.total, 2);
+
+    const startRes = await fetch(`${baseUrl}/api/plans/${createdPlan.plan.id}/start`, { method: 'POST' });
+    assert.equal(startRes.status, 200);
+    assert.equal((await startRes.json()).plan.status, 'running');
+
+    const pauseRes = await fetch(`${baseUrl}/api/plans/${createdPlan.plan.id}/pause`, { method: 'POST' });
+    assert.equal(pauseRes.status, 200);
+    assert.equal((await pauseRes.json()).plan.status, 'paused');
+
+    const skipRes = await fetch(
+      `${baseUrl}/api/plans/${createdPlan.plan.id}/tasks/${createdPlan.tasks[0].id}/action`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'skip' }),
+      }
+    );
+    assert.equal(skipRes.status, 200);
+    assert.equal((await skipRes.json()).task.status, 'skipped');
+
+    // Native session history endpoint validation & response shape
+    const badHist = await fetch(`${baseUrl}/api/sessions/history?agent=codex`);
+    assert.equal(badHist.status, 400);
+    const okHist = await fetch(`${baseUrl}/api/sessions/history?agent=codex&sessionId=nonexistent-sess&limit=20`);
+    assert.equal(okHist.status, 200);
+    const histBody = await okHist.json();
+    assert.equal(histBody.agent, 'codex');
+    assert.equal(histBody.sessionId, 'nonexistent-sess');
+    assert.ok(Array.isArray(histBody.messages));
   });
 });

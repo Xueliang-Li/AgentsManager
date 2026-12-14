@@ -4,6 +4,7 @@ const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { openDatabase } = require('./store/db');
 const { createRepository, normalizeProjectPath } = require('./store/repository');
+const { createPlanScheduleRepo } = require('./store/plan-schedule-repo');
 const { buildQuotaReport } = require('./quota/quota-advisor');
 const { createAgyCalibrator } = require('./quota/agy-calibrator');
 const { createAdapterRegistry } = require('./adapters/registry');
@@ -11,6 +12,8 @@ const { createCodexAdapter, resolveEffectiveSandbox } = require('./adapters/code
 const { createAgyAdapter } = require('./adapters/agy-adapter');
 const { createDeepSeekAdapter } = require('./adapters/deepseek-adapter');
 const { createWorkflowService } = require('./workflows/workflow-service');
+const { createSchedulerEngine } = require('./scheduler/scheduler-engine');
+const { createPlanService } = require('./plans/plan-service');
 const { createMcpHandler } = require('./mcp/tools');
 
 function createHubRuntime({
@@ -25,10 +28,13 @@ function createHubRuntime({
   agyServiceUrl = process.env.AGY_CONVERSATION_SERVICE_URL || undefined,
   deepseekOptions,
   mcpParentRunId,
+  autoStartScheduler = false,
+  schedulerPollIntervalMs,
   maxDepth = 3,
 } = {}) {
   const db = openDatabase(dbPath);
   const repo = createRepository(db);
+  const planScheduleRepo = createPlanScheduleRepo(db);
 
   const resolvedCalibrationLogPath =
     agyCalibrationLogPath !== undefined
@@ -198,6 +204,7 @@ function createHubRuntime({
     const activeDiscoveredPaths = [];
 
     const absorb = (adapterId, discoveredList) => {
+      let orderIdx = 0;
       for (const proj of discoveredList || []) {
         if (!proj || !proj.path) continue;
         activeDiscoveredPaths.push(proj.path);
@@ -210,16 +217,32 @@ function createHubRuntime({
         const key = saved.path.toLowerCase();
         const existingMeta = metaByPath.get(key) || {
           agents: new Set(),
+          agentNames: {},
+          agentOrder: {},
+          agentAliasPaths: {},
           agyProjectId: null,
           codexProjectId: null,
           aliasPaths: new Set([saved.path]),
         };
         existingMeta.agents.add(adapterId);
+        if (proj.name && String(proj.name).trim()) {
+          existingMeta.agentNames[adapterId] = String(proj.name).trim();
+        }
+        if (existingMeta.agentOrder[adapterId] === undefined) {
+          existingMeta.agentOrder[adapterId] = orderIdx;
+        }
+        orderIdx += 1;
+        if (!existingMeta.agentAliasPaths[adapterId]) {
+          existingMeta.agentAliasPaths[adapterId] = new Set([saved.path]);
+        }
         if (proj.agyProjectId) existingMeta.agyProjectId = proj.agyProjectId;
         if (proj.codexProjectId) existingMeta.codexProjectId = proj.codexProjectId;
         if (proj.deepseekDesktop) existingMeta.deepseekDesktop = true;
         if (Array.isArray(proj.aliasPaths)) {
-          for (const alias of proj.aliasPaths) existingMeta.aliasPaths.add(alias);
+          for (const alias of proj.aliasPaths) {
+            existingMeta.aliasPaths.add(alias);
+            existingMeta.agentAliasPaths[adapterId].add(alias);
+          }
         }
         metaByPath.set(key, existingMeta);
       }
@@ -241,25 +264,38 @@ function createHubRuntime({
 
     const enriched = repo.listProjects().map((proj) => {
       const m = metaByPath.get(proj.path.toLowerCase());
+      const agentNames = m ? { ...m.agentNames } : {};
+      const displayName = (agent && agentNames[agent]) || proj.name;
       return {
         ...proj,
+        name: displayName,
+        agentNames,
         agents: m ? Array.from(m.agents) : [],
         agyProjectId: m ? m.agyProjectId : null,
         codexProjectId: m ? m.codexProjectId : null,
         deepseekDesktop: Boolean(m?.deepseekDesktop),
-        aliasPaths: m ? Array.from(m.aliasPaths) : [proj.path],
+        aliasPaths:
+          agent && m && m.agentAliasPaths[agent]
+            ? Array.from(m.agentAliasPaths[agent])
+            : m
+            ? Array.from(m.aliasPaths)
+            : [proj.path],
+        _agentOrder: agent && m && m.agentOrder[agent] !== undefined ? m.agentOrder[agent] : Number.MAX_SAFE_INTEGER,
       };
     });
 
     if (agent) {
-      return enriched.filter((p) => {
-        if (p.agents.length > 0) {
-          return p.agents.includes(agent);
-        }
-        return p.source === 'manual';
-      });
+      return enriched
+        .filter((p) => {
+          if (p.agents.length > 0) {
+            return p.agents.includes(agent);
+          }
+          return p.source === 'manual';
+        })
+        .sort((a, b) => a._agentOrder - b._agentOrder)
+        .map(({ _agentOrder, ...rest }) => rest);
     }
-    return enriched;
+    return enriched.map(({ _agentOrder, ...rest }) => rest);
   }
 
   async function listModels(agent) {
@@ -269,6 +305,15 @@ function createHubRuntime({
       return { agent, ...info };
     }
     return { agent, defaultModel: null, models: [] };
+  }
+
+  async function getSessionHistory({ agent, sessionId, limit = 60 } = {}) {
+    const adapter = registry.require(agent);
+    if (typeof adapter.getSessionHistory === 'function') {
+      const data = await adapter.getSessionHistory({ sessionId, limit });
+      return { agent, sessionId, ...data };
+    }
+    return { agent, sessionId, messages: [], truncated: false, totalParsed: 0, source: 'none' };
   }
 
   async function executeDispatchRun(
@@ -297,6 +342,10 @@ function createHubRuntime({
       });
 
       const isTerminal = result.status !== 'inbox_pending' && result.status !== 'running';
+      const metaPatch = {};
+      if (result.errorCode) metaPatch.errorCode = result.errorCode;
+      if (result.delivery) metaPatch.delivery = result.delivery;
+      if (result.lockFallback) metaPatch.lockFallback = true;
       const updatedRun = repo.updateRun(run.id, {
         status: result.status,
         sessionId: result.sessionId || run.sessionId,
@@ -304,7 +353,7 @@ function createHubRuntime({
         sandbox: result.sandbox || run.sandbox,
         finishedAt: isTerminal ? new Date().toISOString() : null,
         errorMessage: result.errorMessage || null,
-        ...(result.errorCode ? { meta: { ...repo.getRun(run.id)?.meta, errorCode: result.errorCode } } : {}),
+        ...(Object.keys(metaPatch).length > 0 ? { meta: { ...repo.getRun(run.id)?.meta, ...metaPatch } } : {}),
       });
 
       let artifact = null;
@@ -357,6 +406,7 @@ function createHubRuntime({
     depth = 0,
     parentRunId = null,
     workflowId = null,
+    extraMeta = null,
   }) {
     if (!agent) throw new Error('agent is required');
     if (!prompt || !String(prompt).trim()) throw new Error('prompt is required');
@@ -413,8 +463,9 @@ function createHubRuntime({
       parentRunId,
       workflowId,
       meta:
-        model || reasoningEffort || projectId || fastMode || useSessionQueue || deepseekDesktop
+        model || reasoningEffort || projectId || fastMode || useSessionQueue || deepseekDesktop || extraMeta
           ? {
+              ...(extraMeta && typeof extraMeta === 'object' ? extraMeta : {}),
               model: model || null,
               reasoningEffort: reasoningEffort || null,
               projectId: projectId || null,
@@ -456,10 +507,30 @@ function createHubRuntime({
     onRunFinished: finishRunController,
   });
 
+  const schedulerEngine = createSchedulerEngine({
+    planScheduleRepo,
+    getQuotaReport,
+    dispatchTurn,
+    pollIntervalMs: schedulerPollIntervalMs,
+  });
+
+  const planService = createPlanService({
+    planScheduleRepo,
+    schedulerEngine,
+    getQuotaReport,
+  });
+  schedulerEngine.setPlanTicker((ctx) => planService.tickPlans(ctx));
+
+  if (autoStartScheduler) {
+    schedulerEngine.start();
+  }
+
   const mcpHandler = createMcpHandler({
     repo,
     registry,
     workflowService,
+    schedulerEngine,
+    planService,
     getQuotaReport,
     dispatchTurn,
     mcpParentRunId,
@@ -467,6 +538,7 @@ function createHubRuntime({
   });
 
   function close() {
+    schedulerEngine.stop();
     for (const controller of activeControllers.values()) {
       try {
         controller.abort();
@@ -481,10 +553,13 @@ function createHubRuntime({
   return {
     db,
     repo,
+    planScheduleRepo,
     registry,
     codexAdapter,
     agyAdapter,
     workflowService,
+    schedulerEngine,
+    planService,
     mcpHandler,
     runEvents,
     runEventHistory,
@@ -494,6 +569,7 @@ function createHubRuntime({
     getAgyCalibrations,
     syncDiscoveredProjects,
     listModels,
+    getSessionHistory,
     dispatchTurn,
     dispatchTurnAsync,
     cancelRun,

@@ -98,8 +98,8 @@ function createAgyCliQueries({ command, execCli = execFileAsync }) {
   }
 
   return {
-    getModels: cachedQuery(['models'], parseModels, 60_000),
-    getUsage: cachedQuery(['usage', '--json'], parseUsage, 15_000),
+    getModels: cachedQuery(['models'], parseModels, 300_000),
+    getUsage: cachedQuery(['usage', '--json'], parseUsage, 60_000),
   };
 }
 

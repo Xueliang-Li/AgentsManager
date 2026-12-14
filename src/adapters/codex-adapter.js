@@ -12,10 +12,16 @@ const {
 } = require('../quota/codex-log-parser');
 const { buildCodexQuotaSnapshot } = require('../quota/quota-advisor');
 const { runCodexSessionQueue } = require('./codex-session-queue');
+const { readCodexSessionHistory } = require('./session-history');
 
 const VALID_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
 const FAST_MODE_DISABLED_FEATURES = ['plugins', 'apps', 'browser_use', 'computer_use'];
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
+const CODEX_SESSION_UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+function isCodexSessionLockError(text) {
+  return /already has an active writer|thread-store conflict/i.test(String(text || ''));
+}
 
 function listConfiguredCodexMcpServers(codexHome = getDefaultCodexHome()) {
   if (!codexHome) return [];
@@ -341,11 +347,18 @@ function createCodexAdapter({
 } = {}) {
   const resolvedCodexHome = codexHome || (sessionsDir ? path.dirname(sessionsDir) : getDefaultCodexHome());
 
-  function listSessions({ projectPath, includeArchived = false, includeUnassigned = false, limit = 50 } = {}) {
+  function listSessions({
+    projectPath,
+    includeArchived = false,
+    includeUnassigned = false,
+    includeExec = false,
+    limit = 50,
+  } = {}) {
     const catalog = loadCodexCatalog(resolvedCodexHome, {
       projectPath,
       includeArchived,
       includeUnassigned,
+      includeExec,
       limit,
     });
     if (catalog) {
@@ -389,7 +402,7 @@ function createCodexAdapter({
     timeoutMs: turnTimeoutMs = timeoutMs,
   } = {}) {
     if (useSessionQueue) {
-      const validSession = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(String(sessionId || ''));
+      const validSession = CODEX_SESSION_UUID_RE.test(String(sessionId || ''));
       if (!validSession || mode !== 'ask' || model || reasoningEffort || fastMode || (sandbox && sandbox !== 'session-inherited')) {
         return Promise.resolve({
           sessionId, status: 'failed', outputText: '', rawEvents: [],
@@ -399,7 +412,7 @@ function createCodexAdapter({
       return runCodexSessionQueue({
         ...resolveCodexInvocation(codexBin), codexHome: resolvedCodexHome, sessionId, prompt, runId,
         onEvent, signal, timeoutMs: turnTimeoutMs, execQueue,
-      });
+      }).then((queueResult) => ({ ...queueResult, delivery: 'codex_session_queue' }));
     }
     const effectiveSandbox = resolveEffectiveSandbox({ mode, sandbox });
     const disableMcpServers = fastMode ? listConfiguredCodexMcpServers(resolvedCodexHome) : [];
@@ -585,6 +598,75 @@ function createCodexAdapter({
         }
 
         const ok = code === 0 && !parsed.errorMessage;
+        const rawError = ok ? null : parsed.errorMessage || stderrText.trim() || `Codex exited with code ${code}`;
+
+        if (!ok && isCodexSessionLockError(rawError)) {
+          if (mode === 'review') {
+            resolve({
+              sessionId: resolvedSessionId,
+              outputText: parsed.outputText,
+              rawEvents: parsed.rawEvents,
+              status: 'failed',
+              exitCode: code,
+              sandbox: effectiveSandbox,
+              errorCode: 'CODEX_SESSION_LOCKED',
+              errorMessage:
+                '该 Codex 会话正由 Codex 桌面端打开（会话锁占用）。只读审阅模式为保障安全不会向已打开的可写桌面会话自动入队；请在 Codex 桌面端切换到其他会话后重试，或新建会话发起只读审阅。',
+            });
+            return;
+          }
+
+          if (resolvedSessionId && CODEX_SESSION_UUID_RE.test(String(resolvedSessionId))) {
+            emit({
+              type: 'codex_queue_fallback',
+              text: '检测到该 Codex 会话正由桌面端打开（会话锁占用），已自动改用官方会话队列（codex queue）无缝投递并沿用桌面会话的模型与权限...',
+            });
+            runCodexSessionQueue({
+              command,
+              prefixArgs,
+              codexHome: resolvedCodexHome,
+              sessionId: resolvedSessionId,
+              prompt,
+              runId,
+              onEvent,
+              signal,
+              timeoutMs: turnTimeoutMs,
+              execQueue,
+            }).then(
+              (queueResult) =>
+                resolve({
+                  ...queueResult,
+                  delivery: 'codex_session_queue',
+                  lockFallback: true,
+                }),
+              (err) =>
+                resolve({
+                  sessionId: resolvedSessionId,
+                  outputText: '',
+                  rawEvents: parsed.rawEvents,
+                  status: 'failed',
+                  exitCode: code,
+                  sandbox: effectiveSandbox,
+                  errorCode: 'CODEX_SESSION_LOCKED',
+                  errorMessage: `检测到会话锁后自动队列接管失败：${err.message}`,
+                })
+            );
+            return;
+          }
+
+          resolve({
+            sessionId: resolvedSessionId,
+            outputText: parsed.outputText,
+            rawEvents: parsed.rawEvents,
+            status: 'failed',
+            exitCode: code,
+            sandbox: effectiveSandbox,
+            errorCode: 'CODEX_SESSION_LOCKED',
+            errorMessage: '该 Codex 会话正由桌面端或另一个任务占用（会话锁冲突）。请稍后重试或在该项目新建会话。',
+          });
+          return;
+        }
+
         resolve({
           sessionId: resolvedSessionId,
           outputText: parsed.outputText,
@@ -592,9 +674,18 @@ function createCodexAdapter({
           status: ok ? 'succeeded' : 'failed',
           exitCode: code,
           sandbox: effectiveSandbox,
-          errorMessage: ok ? null : parsed.errorMessage || stderrText.trim() || `Codex exited with code ${code}`,
+          errorMessage: rawError,
         });
       });
+    });
+  }
+
+  function getSessionHistory({ sessionId, limit = 60 } = {}) {
+    return readCodexSessionHistory({
+      codexHome: resolvedCodexHome,
+      sessionsDir,
+      sessionId,
+      limit,
     });
   }
 
@@ -602,6 +693,7 @@ function createCodexAdapter({
     id: 'codex',
     displayName: 'Codex CLI',
     listSessions,
+    getSessionHistory,
     listModels,
     discoverProjects,
     getQuotaSnapshot,

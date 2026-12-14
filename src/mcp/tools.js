@@ -217,6 +217,163 @@ const TOOL_DEFINITIONS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'hub_schedule_dispatch',
+    description:
+      'Schedules a single agent dispatch to fire at a specific time (runAt), when quota recovers (quota_ready), or both (time_and_quota), with optional pre-authorized fallback model/agent.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        label: { type: 'string' },
+        agent: { type: 'string', enum: ['codex', 'agy', 'deepseek'] },
+        projectPath: { type: 'string' },
+        projectId: { type: 'string' },
+        sessionId: { type: 'string' },
+        model: { type: 'string' },
+        reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+        mode: { type: 'string', enum: ['ask', 'review', 'execute'] },
+        sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
+        fastMode: { type: 'boolean' },
+        requireReply: { type: 'boolean' },
+        deepseekDesktop: { type: 'boolean' },
+        prompt: { type: 'string' },
+        triggerType: { type: 'string', enum: ['at_time', 'quota_ready', 'time_and_quota'] },
+        runAt: { type: 'string', description: 'ISO-8601 timestamp when to run.' },
+        minRemainingPct: { type: 'number', minimum: 0, maximum: 100 },
+        onQuotaShortage: { type: 'string', enum: ['auto_fallback', 'wait_quota', 'pause_confirm'] },
+        fallback: {
+          type: 'object',
+          properties: {
+            agent: { type: 'string', enum: ['codex', 'agy', 'deepseek'] },
+            model: { type: 'string' },
+            reasoningEffort: { type: 'string' },
+            projectPath: { type: 'string' },
+            sessionId: { type: 'string' },
+          },
+        },
+      },
+      required: ['agent', 'prompt'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'hub_list_schedules',
+    description:
+      'Lists scheduled / quota-waiting single dispatches tracked by AgentsManager.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string' },
+        agent: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'hub_cancel_schedule',
+    description:
+      'Cancels a pending or quota-waiting scheduled dispatch by jobId.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string' },
+      },
+      required: ['jobId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'hub_plan_create',
+    description:
+      'Creates a structured multi-task Spec -> Plan orchestration with per-task agent (codex/agy/deepseek), model, project, session (or @from:prev), dependencies, schedule/quota trigger, and fallback model/agent policy.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        goal: { type: 'string' },
+        specSummary: { type: 'string' },
+        specArtifactId: { type: 'string' },
+        defaultProjectPath: { type: 'string' },
+        autoStart: { type: 'boolean', description: 'Optional: immediately start the plan after creation.' },
+        tasks: {
+          type: 'array',
+          minItems: 1,
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              key: { type: 'string' },
+              seq: { type: 'integer', minimum: 1 },
+              title: { type: 'string' },
+              prompt: { type: 'string' },
+              dependsOn: { type: 'array', items: { type: ['string', 'integer'] } },
+              agent: { type: 'string', enum: ['codex', 'agy', 'deepseek'] },
+              projectPath: { type: 'string' },
+              projectId: { type: 'string' },
+              sessionId: { type: 'string', description: 'Optional existing sessionId or @from:prev / @from:<taskId>.' },
+              model: { type: 'string' },
+              reasoningEffort: { type: 'string' },
+              mode: { type: 'string', enum: ['ask', 'review', 'execute'] },
+              sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
+              fastMode: { type: 'boolean' },
+              requireReply: { type: 'boolean' },
+              deepseekDesktop: { type: 'boolean' },
+              triggerType: { type: 'string', enum: ['immediate', 'at_time', 'quota_ready', 'time_and_quota'] },
+              runAt: { type: 'string' },
+              minRemainingPct: { type: 'number', minimum: 0, maximum: 100 },
+              onQuotaShortage: { type: 'string', enum: ['auto_fallback', 'wait_quota', 'pause_confirm'] },
+              fallback: {
+                type: 'object',
+                properties: {
+                  agent: { type: 'string', enum: ['codex', 'agy', 'deepseek'] },
+                  model: { type: 'string' },
+                  reasoningEffort: { type: 'string' },
+                  projectPath: { type: 'string' },
+                  sessionId: { type: 'string' },
+                },
+              },
+            },
+            required: ['title', 'prompt', 'agent'],
+          },
+        },
+      },
+      required: ['title', 'tasks'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'hub_plan_status',
+    description:
+      'Returns detailed status and tasks for a multi-task plan by planId, or lists all recent plans if planId is omitted.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        planId: { type: 'string' },
+        status: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'hub_plan_control',
+    description:
+      'Controls a multi-task plan (start/pause/cancel) or a specific task within it (run_now/retry/use_fallback/force_primary/wait_quota/skip/cancel).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        planId: { type: 'string' },
+        taskId: { type: 'string', description: 'Omit to control the whole plan; provide to control a single task.' },
+        action: {
+          type: 'string',
+          enum: ['start', 'pause', 'cancel', 'run_now', 'retry', 'use_fallback', 'force_primary', 'wait_quota', 'skip'],
+        },
+      },
+      required: ['planId', 'action'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function toolSuccess(payload) {
@@ -240,6 +397,8 @@ function createMcpHandler({
   repo,
   registry,
   workflowService,
+  schedulerEngine = null,
+  planService = null,
   getQuotaReport,
   dispatchTurn,
   mcpParentRunId = null,
@@ -544,6 +703,63 @@ function createMcpHandler({
           }
 
           return toolSuccess({ run, artifact, workflowSync });
+        }
+
+        case 'hub_schedule_dispatch': {
+          if (!schedulerEngine) return toolError('Scheduler engine is not enabled');
+          const job = schedulerEngine.scheduleJob(args);
+          return toolSuccess({ job });
+        }
+
+        case 'hub_list_schedules': {
+          if (!schedulerEngine) return toolError('Scheduler engine is not enabled');
+          const jobs = schedulerEngine.listJobs({
+            status: args.status,
+            agent: args.agent,
+            limit: args.limit || 50,
+          });
+          return toolSuccess({ jobs });
+        }
+
+        case 'hub_cancel_schedule': {
+          if (!schedulerEngine) return toolError('Scheduler engine is not enabled');
+          if (!args.jobId) return toolError('Missing required argument: jobId');
+          const job = schedulerEngine.cancelJob(args.jobId);
+          return toolSuccess({ job });
+        }
+
+        case 'hub_plan_create': {
+          if (!planService) return toolError('Plan service is not enabled');
+          const created = planService.createPlan(args);
+          if (args.autoStart) {
+            const started = planService.startPlan(created.plan.id);
+            return toolSuccess(started);
+          }
+          return toolSuccess(created);
+        }
+
+        case 'hub_plan_status': {
+          if (!planService) return toolError('Plan service is not enabled');
+          if (args.planId) {
+            const detail = await planService.getPlanDetail(args.planId);
+            if (!detail) return toolError(`Plan not found: ${args.planId}`);
+            return toolSuccess(detail);
+          }
+          const plans = planService.listPlans({ status: args.status, limit: args.limit || 50 });
+          return toolSuccess({ plans });
+        }
+
+        case 'hub_plan_control': {
+          if (!planService) return toolError('Plan service is not enabled');
+          if (!args.planId) return toolError('Missing required argument: planId');
+          if (args.taskId) {
+            const res = await planService.controlTask(args.planId, args.taskId, { action: args.action });
+            return toolSuccess(res);
+          }
+          if (args.action === 'start') return toolSuccess(planService.startPlan(args.planId));
+          if (args.action === 'pause') return toolSuccess(planService.pausePlan(args.planId));
+          if (args.action === 'cancel') return toolSuccess(planService.cancelPlan(args.planId));
+          return toolError(`Unsupported plan-level action: ${args.action}`);
         }
 
         default:

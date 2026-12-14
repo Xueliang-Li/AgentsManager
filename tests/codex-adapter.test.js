@@ -914,6 +914,199 @@ describe('codex-adapter & agy-adapter & registry', () => {
     }
   });
 
+  it('automatically falls back to codex session queue when resume hits an active writer lock', async (t) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'am-codex-lock-'));
+    const stateFile = path.join(home, 'state_5.sqlite');
+    const rollout = path.join(home, 'rollout.jsonl');
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const sessionId = '00000000-0000-4000-8000-0000000000a1';
+    const db = new DatabaseSync(stateFile);
+    db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER)');
+    db.prepare('INSERT INTO threads VALUES (?, ?, 0)').run(sessionId, rollout);
+    db.close();
+    fs.writeFileSync(rollout, '{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"old"}}\n');
+
+    const events = [];
+    let queueCalls = 0;
+    const adapter = createCodexAdapter({
+      codexHome: home,
+      codexBin: 'codex.exe',
+      spawnFn: () =>
+        createFakeChildProcess({
+          exitCode: 1,
+          stderrText: `2026-12-14T07:20:00Z ERROR codex_core::session: thread-store conflict: thread ${sessionId} already has an active writer (code -32600)`,
+        }),
+      execQueue: async (_bin, args) => {
+        queueCalls += 1;
+        assert.deepEqual(args.slice(0, 4), ['queue', '--thread', sessionId, '--message']);
+        const replyEvents = [
+          { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-lock-1' } },
+          { type: 'turn_context', payload: { turn_id: 'turn-lock-1', model: 'gpt-6.3-astra', effort: 'high' } },
+          { type: 'event_msg', payload: { type: 'user_message', message: args[4] } },
+          { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-lock-1', last_agent_message: 'Auto-queued reply!' } },
+        ];
+        fs.appendFileSync(rollout, `${replyEvents.map((e) => JSON.stringify(e)).join('\n')}\n`);
+        return { stdout: `Queued message lock-fallback for thread ${sessionId}.` };
+      },
+    });
+
+    const result = await adapter.runTurn({
+      runId: 'run_lock_test_1',
+      sessionId,
+      mode: 'ask',
+      model: 'gpt-6.3-astra',
+      prompt: '继续讨论方案',
+      onEvent: (evt) => events.push(evt),
+    });
+
+    assert.equal(queueCalls, 1);
+    assert.equal(result.status, 'succeeded');
+    assert.equal(result.outputText, 'Auto-queued reply!');
+    assert.equal(result.sandbox, 'session-inherited');
+    assert.equal(result.delivery, 'codex_session_queue');
+    assert.equal(result.lockFallback, true);
+    assert.ok(events.some((e) => e.type === 'codex_queue_fallback'));
+  });
+
+  it('refuses auto-queue fallback on session lock in review mode and explains clearly in Chinese', async () => {
+    const sessionId = '00000000-0000-4000-8000-0000000000a2';
+    const adapter = createCodexAdapter({
+      codexBin: 'codex.exe',
+      spawnFn: () =>
+        createFakeChildProcess({
+          exitCode: 1,
+          stderrText: `thread-store conflict: thread ${sessionId} already has an active writer (code -32600)`,
+        }),
+      execQueue: async () => {
+        assert.fail('review mode must not auto-queue onto a write-enabled desktop session');
+      },
+    });
+
+    const result = await adapter.runTurn({
+      runId: 'run_lock_review_1',
+      sessionId,
+      mode: 'review',
+      prompt: '只读审阅代码',
+    });
+
+    assert.equal(result.status, 'failed');
+    assert.equal(result.errorCode, 'CODEX_SESSION_LOCKED');
+    assert.match(result.errorMessage, /会话锁/);
+    assert.match(result.errorMessage, /只读审阅/);
+  });
+
+  it('excludes projectless AGY headless conversations when configured projects exist unless includeUnassigned is true', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-sync-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const agyDataDir = path.join(root, 'antigravity');
+    const projectsDir = path.join(root, 'config', 'projects');
+    fs.mkdirSync(agyDataDir, { recursive: true });
+    fs.mkdirSync(projectsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projectsDir, 'proj-1.json'),
+      JSON.stringify({
+        id: 'agy-proj-1',
+        name: 'Antigravity',
+        projectResources: { resources: [{ folderUri: 'file:///C:/Example/Projects/Antigravity' }] },
+      })
+    );
+
+    const agy = createAgyAdapter({
+      agyDataDir,
+      lsAddress: '127.0.0.1:5387',
+      csrfToken: 'tok',
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({
+          conversations: [
+            {
+              id: 'conv-real-1',
+              metadata: { projectId: 'agy-proj-1', createTime: '2026-12-14T06:00:00Z' },
+              annotations: { title: '扩展/插件' },
+              state: { updateTime: '2026-12-14T06:10:00Z' },
+            },
+            {
+              id: 'conv-headless-noise',
+              metadata: { createTime: '2026-12-14T06:05:00Z' },
+              annotations: { title: 'AM_FINAL_AGY_OK' },
+              state: { updateTime: '2026-12-14T06:15:00Z' },
+            },
+          ],
+        }),
+      }),
+    });
+
+    const synced = await agy.listSessions();
+    assert.deepEqual(synced.map((s) => s.sessionId), ['conv-real-1']);
+
+    const withUnassigned = await agy.listSessions({ includeUnassigned: true });
+    assert.equal(withUnassigned.length, 2);
+  });
+
+  it('does not inject stale agy_cli SQLite runs into AGY sessions when live ConversationService is authoritative', async (t) => {
+    const db = openDatabase(':memory:');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-live-only-'));
+    t.after(() => {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    const repo = createRepository(db);
+    const agyDataDir = path.join(root, 'antigravity');
+    const projectsDir = path.join(root, 'config', 'projects');
+    fs.mkdirSync(agyDataDir, { recursive: true });
+    fs.mkdirSync(projectsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projectsDir, 'proj-1.json'),
+      JSON.stringify({
+        id: 'agy-proj-1',
+        name: 'Antigravity',
+        projectResources: {
+          resources: [
+            { folderUri: 'file:///C:/Example/Projects/Antigravity' },
+            { folderUri: 'file:///C:/Example/Projects/AgentsManager' },
+          ],
+        },
+      })
+    );
+
+    // Simulate a previous agy_cli smoke test stored in AgentsManager SQLite runs
+    repo.createRun({
+      agent: 'agy',
+      projectPath: 'C:\\Example\\Projects\\AgentsManager',
+      sessionId: 'stale-cli-smoke-1',
+      mode: 'ask',
+      prompt: 'Harmless AgentsManager collaboration test',
+      status: 'succeeded',
+      meta: { delivery: 'agy_cli' },
+    });
+
+    const agy = createAgyAdapter({
+      repo,
+      agyDataDir,
+      lsAddress: '127.0.0.1:5387',
+      csrfToken: 'tok',
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({
+          conversations: [
+            {
+              id: 'conv-live-1',
+              metadata: { projectId: 'agy-proj-1', createTime: '2026-12-14T06:00:00Z' },
+              annotations: { title: '扩展/插件' },
+              state: { updateTime: '2026-12-14T06:10:00Z' },
+            },
+          ],
+        }),
+      }),
+    });
+
+    const synced = await agy.listSessions();
+    assert.deepEqual(synced.map((s) => s.sessionId), ['conv-live-1']);
+
+    const withUnassigned = await agy.listSessions({ includeUnassigned: true });
+    assert.ok(withUnassigned.some((s) => s.sessionId === 'stale-cli-smoke-1'));
+  });
+
   it('registers and resolves pluggable adapters via registry', () => {
     const registry = createAdapterRegistry();
     registry.register({ id: 'codex', displayName: 'Codex CLI' });
